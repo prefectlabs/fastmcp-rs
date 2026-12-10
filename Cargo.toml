@@ -5,9 +5,10 @@ members = ["crates/*", "conformance", "examples"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-# 1.88 is the first release with let chains in edition 2024.  See the
-# "Minimum supported Rust version" section of CONTRIBUTING.md before raising it.
-rust-version = "1.88"
+# docket-rs, which fastmcp-rs-tasks builds on, needs 1.99, and one MSRV for
+# the whole workspace keeps CI to one MSRV job.  See the "Minimum supported
+# Rust version" section of CONTRIBUTING.md before raising it.
+rust-version = "1.99"
 license = "Apache-2.0"
 authors = ["Prefect Technologies, Inc."]
 repository = "https://github.com/prefectlabs/fastmcp-rs"
@@ -46,6 +47,10 @@ http = "1.6.0"
 http-body-util = "0.1.5"
 bytes = "1.12.2"
 tower-service = "0.3.3"
+
+# Background tasks.  The `memory` feature runs an in-process Redis (Lua 5.4,
+# built from C), so tasks work with no server and the tests run everywhere.
+docket-rs = { version = "0.7.1", features = ["memory"] }
 
 # Dev dependencies.
 rstest = "0.29.1"

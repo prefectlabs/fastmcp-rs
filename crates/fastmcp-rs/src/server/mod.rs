@@ -28,7 +28,7 @@ use crate::{
 
 /// How long a sealed `requestState` stays valid unless the server says
 /// otherwise.
-const REQUEST_STATE_TTL: Duration = Duration::from_secs(10 * 60);
+const REQUEST_STATE_TTL: Duration = Duration::from_mins(10);
 
 /// Logged when an HTTP server seals `requestState` with a random key.
 const RANDOM_KEY_WARNING: &str = "no request-state key is set, so each process seals requestState with its own random key; set FASTMCP_REQUEST_STATE_KEY when more than one replica serves this server";
