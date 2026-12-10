@@ -351,6 +351,10 @@ name = "fastmcp-rs-examples"
 version = "0.1.0"
 dependencies = [
  "fastmcp-rs",
+ "schemars",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
