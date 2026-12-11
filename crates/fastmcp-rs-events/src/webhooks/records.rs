@@ -236,11 +236,12 @@ impl Webhooks {
     /// as it is.  A record that is gone is not recreated: the subscription
     /// was removed meanwhile.
     pub(super) async fn keep_progress(&self, id: &str) -> Result<bool, BoxError> {
-        let Some(mut progress) = self.load_progress(id).await? else {
-            return Ok(false);
-        };
-        let truncated = std::mem::take(&mut progress.truncated);
-        self.save_progress(id, &progress).await?;
+        let stored = self.load_progress(id).await?;
+        let truncated = stored.as_ref().is_some_and(|progress| progress.truncated);
+        if let Some(mut progress) = stored {
+            progress.truncated = false;
+            self.save_progress(id, &progress).await?;
+        }
         Ok(truncated)
     }
 

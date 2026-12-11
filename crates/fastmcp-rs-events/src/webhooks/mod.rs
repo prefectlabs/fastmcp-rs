@@ -252,6 +252,8 @@ impl EventsExtension {
             .webhooks
             .as_ref()
             .ok_or("webhook delivery is not configured")?;
+        self.subscriber_context(None, CancellationToken::new())
+            .ok_or("the events extension has not started")?;
         let tracker = TaskTracker::new();
         let dispatched = webhooks
             .dispatch(self, &CancellationToken::new(), &tracker)

@@ -173,13 +173,11 @@ fn rejected(status: StatusCode) -> Failure {
     Failure { category, retry }
 }
 
-/// The failure a client error is: a timeout, a TLS handshake that failed,
-/// which rustls reports as invalid data, or any other failure to reach the
-/// receiver.
+/// The failure a client error is: a TLS handshake that failed, which
+/// rustls reports as invalid data, or any other failure to reach the
+/// receiver.  The client has no timeout of its own: [`Webhooks::post`]
+/// bounds the whole attempt.
 fn failed(error: &reqwest::Error) -> Failure {
-    if error.is_timeout() {
-        return TIMEOUT;
-    }
     let mut source: Option<&(dyn StdError + 'static)> = error.source();
     while let Some(cause) = source {
         let invalid = cause

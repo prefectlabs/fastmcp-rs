@@ -128,7 +128,7 @@ impl Drop for Admitted {
 
 /// The webhook-id of a control envelope: the same for every resend at one
 /// position.
-fn control_id(kind: &str, subscription_id: &str, at: Option<&str>) -> String {
+pub(super) fn control_id(kind: &str, subscription_id: &str, at: Option<&str>) -> String {
     let parts = [json!(subscription_id), json!(at.unwrap_or_default())];
     format!("msg_{kind}_{}", &digest(&parts)[..24])
 }
@@ -198,7 +198,13 @@ impl Webhooks {
                     let _busy = busy;
                     // Never closed, so the permit is always granted.
                     let _slot = webhooks.senders.slots.acquire().await;
-                    let delivered = webhooks.deliver_claimed(&events, &registration, &id, &cancel).await;
+                    // Stopping drops a delivery mid-POST: its progress is not
+                    // saved, so the next sender resends the same webhook-id,
+                    // and its claim lapses within seconds.
+                    let delivered = tokio::select! {
+                        delivered = webhooks.deliver_claimed(&events, &registration, &id, &cancel) => delivered,
+                        () = cancel.cancelled() => Ok(()),
+                    };
                     if let Err(error) = delivered {
                         tracing::error!(parent: None, subscription = id, %error, "delivering a webhook subscription failed");
                     }
@@ -241,7 +247,7 @@ impl Webhooks {
             return Ok(());
         }
         let mut sent = 0;
-        while sent < EVENTS_PER_PASS && !cancel.is_cancelled() {
+        while sent < EVENTS_PER_PASS {
             if sent > 0 {
                 let Some(current) = self.still_live(id).await? else {
                     return Ok(());

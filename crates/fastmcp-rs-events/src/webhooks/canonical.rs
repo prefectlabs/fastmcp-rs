@@ -176,4 +176,4 @@ pub(crate) fn principal(token: &AccessToken) -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
