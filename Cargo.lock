@@ -951,6 +951,7 @@ name = "fastmcp-rs-conformance"
 version = "0.1.0"
 dependencies = [
  "fastmcp-rs",
+ "fastmcp-rs-tasks",
  "schemars",
  "serde",
  "serde_json",

@@ -15,6 +15,8 @@
     reason = "2026-07-28 deprecates sampling and roots, which the scenarios test"
 )]
 
+mod tasks;
+
 use std::{collections::BTreeMap, time::Duration};
 
 use fastmcp::{
@@ -536,7 +538,9 @@ fn server() -> Result<FastMCP, Error> {
             },
         ))
         .skill(code_review_skill()?)
-        .skill_source(nested_skill_provider()))
+        .skill_source(nested_skill_provider())
+        .tools(tasks::tools())
+        .extension(fastmcp_tasks::TasksExtension::new()))
 }
 
 #[tokio::main]
