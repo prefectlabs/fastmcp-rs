@@ -27,7 +27,7 @@ mod sealed {
 /// types only.
 pub trait Kind: sealed::Sealed + Send + Sync + Sized + 'static {
     /// The component as clients list it, such as [`protocol::Tool`].
-    type Definition: Clone + Send + Sync + 'static;
+    type Definition: Clone + serde::Serialize + Send + Sync + 'static;
     /// The parameters of a request for the component, such as
     /// [`CallToolRequestParams`].
     type Params: Send + 'static;
@@ -342,11 +342,15 @@ impl<K: Kind> Served<K> {
         (self.handler)(params, ctx)
     }
 
-    /// The component's key as the transforms leave it, such as
-    /// `tool:search` or `resource:data://info`: what visibility rules judge
-    /// it by.
+    /// The component's key as the transforms leave it, in Python's form
+    /// `{kind}:{name or URI}@{version}`, such as `tool:search@` or
+    /// `resource:data://info@2.0`, with the version from
+    /// `_meta.fastmcp.version`: what visibility rules judge it by.
     pub fn key(&self) -> String {
-        format!("{}:{}", K::PREFIX, K::identity(&self.definition))
+        let definition = serde_json::to_value(&self.definition).unwrap_or_default();
+        let version = &definition["_meta"]["fastmcp"]["version"];
+        let version = version.as_str().unwrap_or_default();
+        format!("{}:{}@{version}", K::PREFIX, K::identity(&self.definition))
     }
 
     /// The name or URI the component has below the server's transforms,

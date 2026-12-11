@@ -20,6 +20,19 @@ the `client-auth` feature, and governor for the `rate-limit` feature.
 
 ### Added
 
+- Transforms, Python FastMCP's `add_transform`, in `fastmcp::transforms`:
+  `FastMCP::add_transform` and `ServerHandle::add_transform` apply a
+  `Transform` to every component a server serves, and `Transformed` gives
+  one provider transforms of its own.  `providers::Namespace` is a
+  transform, and the module has `ToolTransform`, `PromptsAsTools`,
+  `ResourcesAsTools`, `RegexSearch`, and `Bm25Search`.  Auth checks judge a
+  component as the transforms leave it as well as before, so a component
+  the caller may not use answers as an unknown one under every name.
+  `ServerHandle::served_tool` maps a name through the transforms to the
+  tool it reaches and the name it has below them.  The `Mcp-Param-*` header
+  check, completions, and `AuthMiddleware` look components up through the
+  transforms, and an unknown-tool error or a masked failure names the tool
+  as the client called it.  See [docs/transforms.md](docs/transforms.md).
 - Python FastMCP's built-in middleware, in `fastmcp::middleware`:
   `LoggingMiddleware` and `StructuredLoggingMiddleware`, `TimingMiddleware`
   and `DetailedTimingMiddleware`, `ErrorHandlingMiddleware`,

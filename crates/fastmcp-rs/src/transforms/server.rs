@@ -125,7 +125,9 @@ fn tool_below(server: &ServerHandle, definition: protocol::Tool, auth: AuthCheck
         &below,
         Arc::new(move |params, ctx| {
             let server = server.clone();
-            async move { tools::serve::call_below(&server, params, ctx).await }.boxed()
+            let called = ctx.component().to_owned();
+            async move { tools::serve::call_below(&server, params, ctx, Some(called)).await }
+                .boxed()
         }),
     )
     .called_as(&below)
@@ -231,6 +233,17 @@ pub(crate) async fn resource(
     if let Some(resource) = found(ctx.server(), ctx, uri, Some(access), &*fixed).await? {
         return Ok(Some(Reached::Resource(resource)));
     }
+    let found = template(ctx, uri, access).await?;
+    Ok(found.map(Reached::Template))
+}
+
+/// The resource template the server's transforms serve at `uri`, a URI it
+/// matches or its URI template, when `access`'s caller may see it.
+pub(crate) async fn template(
+    ctx: &Context,
+    uri: &str,
+    access: &Access,
+) -> Result<Option<ServedTemplate>, RequestError> {
     let caller = access.clone();
     let template: Arc<Base<TemplateKind>> = Arc::new(move |uri: String, ctx: Context| {
         let caller = caller.clone();
@@ -244,8 +257,7 @@ pub(crate) async fn resource(
         }
         .boxed()
     });
-    let found = found(ctx.server(), ctx, uri, Some(access), &*template).await?;
-    Ok(found.map(Reached::Template))
+    found(ctx.server(), ctx, uri, Some(access), &*template).await
 }
 
 /// What a read reaches through the transforms.

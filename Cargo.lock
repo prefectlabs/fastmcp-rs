@@ -909,6 +909,7 @@ dependencies = [
  "tower",
  "tower-service",
  "tracing",
+ "unicode-normalization",
  "url",
  "yaml_serde",
 ]

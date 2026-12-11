@@ -24,6 +24,9 @@ use crate::{
 
 /// The definition of the provider's tool that `body` calls, for a call
 /// whose headers rmcp checks and that the server's own tools do not serve.
+/// On a server with transforms, it is the definition of whatever tool the
+/// called name reaches through them, the server's own included, so that
+/// rmcp checks the headers against the tool as the client called it.
 /// The lookup gets a context with the request's headers and access token,
 /// as the call's own lookup does.
 pub(crate) async fn called_tool(

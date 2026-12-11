@@ -101,9 +101,10 @@ impl Operation for CallTool {
 
 impl ServerHandle {
     /// Runs a tool the way a `tools/call` ends: looks `params.name` up in
-    /// the live registry and runs the tool's handler with `params`'s
-    /// arguments, ending the round with an input-required result when the
-    /// handler asks for input.  No middleware or interceptor of this
+    /// the live registry, through the server's
+    /// [transforms](crate::transforms) when it has any, and runs the tool's
+    /// handler with `params`'s arguments, ending the round with an
+    /// input-required result when the handler asks for input.  No middleware or interceptor of this
     /// server runs.  A tool this server serves through a mounted server
     /// runs that server's middleware and interceptors, as every request
     /// for a mounted component does.
@@ -142,28 +143,35 @@ impl ServerHandle {
             };
         }
         if !transforms::transformed(self) {
-            return call_below(self, params, ctx).await;
+            return call_below(self, params, ctx, None).await;
         }
         let served = transforms::tool(self, &ctx, &params.name, caller.as_ref(), true).await?;
-        match served {
-            Some(tool) => tool.call(params, ctx).await,
-            None => Err(super::registry::unknown(&params.name).into()),
-        }
+        let Some(tool) = served else {
+            return Err(super::registry::unknown(&params.name).into());
+        };
+        // The tool runs under the name the client called, so a panic or a
+        // masked error names the tool the client knows.
+        let ctx = ctx.for_call(Incoming::method(Cow::Borrowed("tools/call")).on(&params.name, None));
+        tool.call(params, ctx).await
     }
 }
 
 /// Calls the tool `params` names as a server with no transforms does: its
 /// own tool when the caller may run it, else its first provider's.
+///
+/// The tool's context names it `called`, the name the client called it
+/// by, when a transform renamed it.
 pub(crate) async fn call_below(
     server: &ServerHandle,
     params: CallToolRequestParams,
     ctx: Context,
+    called: Option<String>,
 ) -> Result<CallToolResponse, RequestError> {
     let tool = server.read().tools.get(&params.name).cloned();
     let caller = crate::auth::current_caller();
     let runnable = |tool: &Tool| caller.as_ref().is_none_or(|a| tool.runnable_by(server, a));
     match tool.filter(runnable) {
-        Some(tool) => run(tool, params, ctx).await,
+        Some(tool) => run_as(tool, params, ctx, called).await,
         None => crate::providers::call_tool(server, params, ctx).await,
     }
 }
@@ -175,9 +183,20 @@ pub(crate) async fn run(
     params: CallToolRequestParams,
     ctx: Context,
 ) -> Result<CallToolResponse, RequestError> {
+    run_as(tool, params, ctx, None).await
+}
+
+/// [`run`], with the tool's context naming it `called` when it is given.
+async fn run_as(
+    tool: Tool,
+    params: CallToolRequestParams,
+    ctx: Context,
+    called: Option<String>,
+) -> Result<CallToolResponse, RequestError> {
     let arguments = params.arguments.unwrap_or_default();
+    let name = called.as_deref().unwrap_or(&params.name);
     let request = Incoming::method(Cow::Borrowed("tools/call"))
-        .on(&params.name, Some(&arguments))
+        .on(name, Some(&arguments))
         .answering(params.input_responses, params.request_state);
     let ctx = ctx.for_call(request);
     drive(&ctx, |ctx| tool.call(&ctx, arguments.clone())).await

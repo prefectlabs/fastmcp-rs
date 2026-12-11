@@ -27,6 +27,11 @@ mod tool_transform;
 
 use std::{fmt, sync::Arc};
 
+pub use self::as_tools::{PromptsAsTools, ResourcesAsTools};
+pub use self::search::{Bm25Search, RegexSearch, SearchOptions};
+pub use self::tool_transform::{
+    ArgTransform, Forward, ToolTransform, ToolTransformConfig, ToolTransformError,
+};
 pub use self::{
     chain::Next,
     provider::Transformed,

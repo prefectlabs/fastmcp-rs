@@ -17,7 +17,10 @@ use fastmcp::{
 };
 use serde_json::json;
 
+mod as_tools;
 mod namespace;
+mod search;
+mod tool_transform;
 
 fn echo(name: &str) -> Tool {
     let reply = name.to_owned();
