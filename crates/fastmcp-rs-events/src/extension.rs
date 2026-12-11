@@ -290,7 +290,16 @@ impl EventsExtension {
                 "an x-mcp-header annotation is invalid: {problem}"
             )));
         }
-        let arguments: Arguments = Arc::new(|raw: &JsonObject| {
+        let known = known_properties(&schema);
+        let arguments: Arguments = Arc::new(move |raw: &JsonObject| {
+            // Python refuses an argument its hook has no parameter for, and
+            // serde would drop it without a word.
+            if let Some(extra) = known
+                .as_ref()
+                .and_then(|known| raw.keys().find(|k| !known.contains(*k)))
+            {
+                return Err(format!("{extra}: Unexpected keyword argument"));
+            }
             let arguments: A =
                 serde_json::from_value(Value::Object(raw.clone())).map_err(|e| e.to_string())?;
             to_object(&arguments)
@@ -492,6 +501,23 @@ fn schema_for<T: JsonSchema>() -> JsonObject {
     object.remove("$schema");
     object.remove("title");
     object
+}
+
+/// The argument names a schema allows, or `None` when it allows any, as a
+/// type with a flattened map does.
+fn known_properties(schema: &JsonObject) -> Option<Vec<String>> {
+    if schema
+        .get("additionalProperties")
+        .is_some_and(|extra| extra != &json!(false))
+    {
+        return None;
+    }
+    let properties = schema.get("properties").and_then(Value::as_object);
+    Some(
+        properties
+            .map(|p| p.keys().cloned().collect())
+            .unwrap_or_default(),
+    )
 }
 
 fn is_object(schema: &JsonObject) -> bool {

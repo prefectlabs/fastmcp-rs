@@ -133,8 +133,7 @@ fn mismatch(reason: impl std::fmt::Display) -> EventError {
 /// Checks a request's `Mcp-Name` header against `name`, and each
 /// `Mcp-Param-*` header against the argument `input` marks with
 /// `x-mcp-header`, as rmcp checks a `tools/call`'s.  A request over stdio
-/// or in memory, or one without an `Mcp-Protocol-Version` header, has
-/// nothing to check.  A mismatch is -32020, which the HTTP transport
+/// or in memory has nothing to check.  A mismatch is -32020, which the HTTP transport
 /// answers with status 400.
 pub(crate) fn check_headers(
     ctx: &Context,
@@ -145,9 +144,6 @@ pub(crate) fn check_headers(
     let Some(headers) = ctx.all_http_headers() else {
         return Ok(());
     };
-    if !headers.contains_key("mcp-protocol-version") {
-        return Ok(());
-    }
     let value = single(headers, NAME_HEADER).map_err(mismatch)?;
     if value.as_deref().and_then(decode) != Some(name.to_owned()) {
         return Err(mismatch("Mcp-Name header does not match the event name"));
@@ -271,7 +267,7 @@ fn check_annotations(
             let token = header
                 .as_str()
                 .filter(|h| !h.is_empty() && h.chars().all(is_token_char));
-            let kind = property.get("type").and_then(Value::as_str);
+            let primitive = primitive_type(property.get("type"));
             let problem = match token {
                 None => Some(format!(
                     "{name}: {ANNOTATION} must be a non-empty HTTP token, not {header}"
@@ -279,9 +275,9 @@ fn check_annotations(
                 Some(token) if seen.contains(&token.to_ascii_lowercase()) => Some(format!(
                     "{name}: {ANNOTATION} {token:?} repeats another property's"
                 )),
-                Some(_) if !matches!(kind, Some("string" | "integer" | "boolean")) => Some(
-                    format!("{name}: {ANNOTATION} needs a string, integer, or boolean property"),
-                ),
+                Some(_) if !primitive => Some(format!(
+                    "{name}: {ANNOTATION} needs a string, integer, or boolean property"
+                )),
                 Some(token) => {
                     seen.push(token.to_ascii_lowercase());
                     None
@@ -291,6 +287,17 @@ fn check_annotations(
         }
         check_annotations(property.get("properties"), seen, problems);
     }
+}
+
+/// Whether a property's `type` is a string, integer, or boolean, alone or
+/// with `null`, as an optional argument's is.
+fn primitive_type(kind: Option<&Value>) -> bool {
+    let kinds: Vec<&Value> = match kind {
+        Some(Value::Array(kinds)) => kinds.iter().filter(|k| *k != "null").collect(),
+        Some(kind) => vec![kind],
+        None => Vec::new(),
+    };
+    matches!(kinds.as_slice(), [Value::String(k)] if ["string", "integer", "boolean"].contains(&k.as_str()))
 }
 
 fn is_token_char(c: char) -> bool {
