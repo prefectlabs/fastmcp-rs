@@ -74,7 +74,7 @@ jobs:
         with:
           tools: just@${{ env.JUST_VERSION }},cargo-nextest@${{ env.NEXTEST_VERSION }}
       - if: matrix.os == 'windows-latest'
-        run: cargo nextest run -p fastmcp-rs-store-file --locked --stress-count 400 -E 'test(the_file_store_passes_the_store_checks) | test(delete)'
+        run: cargo nextest run -p fastmcp-rs-store-file --locked --stress-count 1000 -E 'test(the_file_store_passes_the_store_checks) | test(delete)'
       - run: just test
 
   msrv:
