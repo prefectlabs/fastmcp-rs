@@ -4,10 +4,14 @@
 use std::collections::BTreeMap;
 
 use axum::{body::Body, http::Request, http::StatusCode};
-use fastmcp_oauth::{Consent, ConsentPage, OAuthProxyBuilder};
+use fastmcp::store::AnyStore;
+use fastmcp_oauth::{Consent, ConsentPage};
 use rstest::rstest;
 
-use crate::support::{Answer, BASE, Env, Proxy, REDIRECT, encode};
+use crate::{
+    failures::{Fault, FaultyStore},
+    support::{Answer, BASE, Env, Proxy, REDIRECT, encode},
+};
 
 /// A browser's cookie jar.
 #[derive(Clone, Debug, Default)]
@@ -664,9 +668,41 @@ async fn remembered_decisions_keep_the_latest_twenty_five() {
     assert_eq!(keys.len(), 25);
 }
 
-/// Changes a builder so it is a proxy with a consent page.
-pub(crate) fn with_consent(builder: OAuthProxyBuilder) -> OAuthProxyBuilder {
-    builder
-        .consent(Consent::Required)
-        .insecure_allow_any_client_redirect_uri(false)
+#[rstest]
+#[case::reading_the_transaction(false, "get", "mcp-oauth-transactions")]
+#[case::recording_the_csrf_token(false, "put", "mcp-consent-csrf-tokens")]
+#[case::reading_the_client(false, "get", "mcp-oauth-proxy-clients")]
+#[case::reading_the_csrf_token(true, "get", "mcp-consent-csrf-tokens")]
+#[case::spending_the_csrf_token(true, "delete", "mcp-consent-csrf-tokens")]
+#[case::recording_the_approval(true, "put", "mcp-oauth-transactions")]
+#[tokio::test]
+async fn a_store_that_fails_on_the_consent_page_shows_a_fixed_message(
+    #[case] submitting: bool,
+    #[case] operation: &'static str,
+    #[case] collection: &str,
+) {
+    let env = Env::start().await;
+    let store = FaultyStore::new(env.store.clone());
+    let builder = env.builder().store(AnyStore::new(store.clone()));
+    let proxy = env.serve(builder.consent(Consent::Required));
+    let client_id = proxy.register().await;
+    let mut browser = Browser::default();
+
+    let answer = if submitting {
+        let rendered = render(&proxy, &mut browser, &client_id).await;
+        store.fault(operation, collection, 0, Fault::Fail);
+        submit(&proxy, &mut browser, &rendered, "approve").await
+    } else {
+        let started = proxy.authorize_with(&client_id, &[]).await;
+        store.fault(operation, collection, 0, Fault::Fail);
+        browser.get(&proxy, &consent_target(&started)).await
+    };
+
+    assert_eq!(answer.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(
+        answer
+            .body
+            .contains("Internal server error. Please try again.")
+    );
+    assert!(!answer.body.contains("the store is down"));
 }

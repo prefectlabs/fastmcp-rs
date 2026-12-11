@@ -12,6 +12,7 @@ mod consent;
 mod failures;
 mod flow;
 mod hooks;
+mod identity;
 mod lifetimes;
 mod oidc;
 mod options;

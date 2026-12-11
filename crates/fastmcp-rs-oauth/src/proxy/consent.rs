@@ -690,3 +690,102 @@ fn failed(error: &dyn std::fmt::Display) -> Response {
         "Internal server error. Please try again.",
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use axum::http::{HeaderMap, HeaderValue, header};
+    use rstest::rstest;
+
+    use super::{Consent, ConsentPage, ConsentSettings, consent_key, py_json_string};
+
+    fn settings() -> ConsentSettings {
+        ConsentSettings {
+            mode: Consent::Remember,
+            page: ConsentPage::new(),
+            url: "http://localhost:8000/consent".to_owned(),
+            https: false,
+            cookie_key: b"secret".to_vec(),
+        }
+    }
+
+    fn with_cookie(cookie: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, HeaderValue::from_str(cookie).unwrap());
+        headers
+    }
+
+    /// The keys Python's `_make_client_key` makes for the same request, for
+    /// redirect URIs it leaves as they are.
+    #[rstest]
+    #[case::scopes_sorted_once(
+        "client-1",
+        "http://localhost:3000/callback",
+        &["write", "read", "read"],
+        "1fd7fc173fda71d678c6142ed1b89dca10aa0ea61fd231b4d47d2b9f9a26fbdb"
+    )]
+    #[case::escaped_text(
+        "clïent \"q\"\n😀",
+        "http://localhost:3000/cb?x=1",
+        &[],
+        "e7491cd61706f23c4ca491482ca5b9cdffb19a7260c3f93721db780f6ab3ab86"
+    )]
+    fn a_consent_key_matches_pythons(
+        #[case] client_id: &str,
+        #[case] redirect_uri: &str,
+        #[case] scopes: &[&str],
+        #[case] key: &str,
+    ) {
+        let scopes: Vec<String> = scopes.iter().map(|s| (*s).to_owned()).collect();
+        assert_eq!(consent_key(client_id, redirect_uri, &scopes), key);
+    }
+
+    #[test]
+    fn a_string_is_written_as_pythons_json_dumps_writes_it() {
+        assert_eq!(
+            py_json_string("a\"\\\n\r\t\u{8}\u{c}\u{1}é😀~"),
+            r#""a\"\\\n\r\t\b\f\u0001\u00e9\ud83d\ude00~""#
+        );
+    }
+
+    /// A list cookie Python signed with the key `secret`.
+    const PYTHON_LIST: &str = "WyJrMSIsImsyIl0=.wAAMjQMpKmETjnNjl424gX+qY/pDQg0u47So9UfxXPM=";
+
+    #[test]
+    fn a_list_cookie_is_signed_as_python_signs_it() {
+        let settings = settings();
+        assert_eq!(settings.sign("WyJrMSIsImsyIl0="), PYTHON_LIST);
+    }
+
+    #[rstest]
+    #[case::pythons(PYTHON_LIST, &["k1", "k2"])]
+    #[case::quoted(&format!("\"{PYTHON_LIST}\""), &["k1", "k2"])]
+    #[case::unsigned("WyJrMSIsImsyIl0=", &[])]
+    #[case::bad_signature_base64("WyJrMSIsImsyIl0=.!!!", &[])]
+    #[case::forged("WyJrMSIsImsyIl0=.c2lnbmF0dXJl", &[])]
+    #[case::not_base64(&settings().sign("!!!"), &[])]
+    #[case::not_a_list(&settings().sign("eyJhIjoxfQ=="), &[])]
+    fn a_list_cookie_is_read_only_when_it_verifies(#[case] value: &str, #[case] keys: &[&str]) {
+        let headers = with_cookie(&format!("other=1; __MCP_APPROVED_CLIENTS={value}; bare"));
+        assert_eq!(settings().list(&headers, "MCP_APPROVED_CLIENTS"), keys);
+    }
+
+    #[rstest]
+    #[case::valid(r#"{"txn":"t","iat":1.5}"#, Some(("t", 1.5)))]
+    #[case::no_txn(r#"{"iat":1.5}"#, None)]
+    #[case::txn_not_text(r#"{"txn":1,"iat":1.5}"#, None)]
+    #[case::no_iat(r#"{"txn":"t"}"#, None)]
+    fn a_state_cookie_names_its_transaction_and_when_it_was_issued(
+        #[case] json: &str,
+        #[case] state: Option<(&str, f64)>,
+    ) {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let settings = settings();
+        let value = settings.sign(&STANDARD.encode(json));
+        let headers = with_cookie(&format!("__MCP_CONSENT_STATE_abc={value}"));
+
+        let states = settings.states(&headers);
+
+        let found = states.get("__MCP_CONSENT_STATE_abc");
+        assert_eq!(found.map(|(txn, iat)| (txn.as_str(), *iat)), state);
+    }
+}

@@ -465,7 +465,8 @@ fn decode_parts(token: &str) -> Option<(Map<String, Value>, Map<String, Value>)>
 }
 
 /// The scopes an assertion grants, from `scope`, or `scp` as a list or a
-/// string.
+/// string.  The verifier has refused a list that holds anything but
+/// strings.
 fn assertion_scopes(claims: &Map<String, Value>) -> Vec<String> {
     let words = |text: &str| text.split_whitespace().map(str::to_owned).collect();
     if let Some(scope) = claims.get("scope").and_then(Value::as_str) {
@@ -474,10 +475,8 @@ fn assertion_scopes(claims: &Map<String, Value>) -> Vec<String> {
     match claims.get("scp") {
         Some(Value::Array(items)) => items
             .iter()
-            .map(|item| {
-                item.as_str()
-                    .map_or_else(|| item.to_string(), str::to_owned)
-            })
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
             .collect(),
         Some(Value::String(scp)) => words(scp),
         _ => Vec::new(),

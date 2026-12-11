@@ -198,8 +198,73 @@ async fn the_proxy_patterns_apply_to_clients_registered_before_them() {
     );
 }
 
+/// A redirect URI with userinfo reads as another host on the consent page,
+/// and no real client needs one, so the proxy refuses it however it is
+/// configured.
+#[rstest]
+#[case::insecure_any(|b: OAuthProxyBuilder| b)]
+#[case::patterns(|b: OAuthProxyBuilder| b.allowed_client_redirect_uris(["http://localhost:*"]))]
+#[case::consent(|b: OAuthProxyBuilder| b.consent(Consent::Required).insecure_allow_any_client_redirect_uri(false))]
+#[tokio::test]
+async fn a_client_cannot_register_a_redirect_uri_with_userinfo(
+    #[case] change: fn(OAuthProxyBuilder) -> OAuthProxyBuilder,
+) {
+    let env = Env::start().await;
+    let proxy = env.serve(change(env.builder()));
+
+    let answer = proxy
+        .register_with(r#"{"redirect_uris": ["http://evil.example@localhost:3000/cb"]}"#)
+        .await;
+
+    assert_eq!(
+        (answer.status, answer.text("error_description")),
+        (
+            StatusCode::BAD_REQUEST,
+            "Redirect URI 'http://evil.example@localhost:3000/cb' must not contain userinfo."
+                .to_owned()
+        )
+    );
+}
+
+/// Without patterns nothing has checked the redirect URI of a request that
+/// fails, so the error is shown, never sent to it.
+#[rstest]
+#[case::without_patterns(false, StatusCode::BAD_REQUEST, "")]
+#[case::with_patterns(true, StatusCode::FOUND, "invalid_scope")]
+#[tokio::test]
+async fn an_authorization_error_goes_to_the_client_only_when_patterns_checked_it(
+    #[case] patterns: bool,
+    #[case] status: StatusCode,
+    #[case] redirected: &str,
+) {
+    let env = Env::start().await;
+    let mut builder = env.builder();
+    if patterns {
+        builder = builder.allowed_client_redirect_uris(["http://localhost:*"]);
+    }
+    let proxy = env.serve(builder);
+    let client_id = proxy.register().await;
+
+    let answer = proxy
+        .authorize_with(&client_id, &[("scope", "unregistered")])
+        .await;
+
+    assert_eq!(answer.status, status, "{}", answer.body);
+    let location = answer
+        .headers
+        .get("location")
+        .map(|_| answer.location_param("error"));
+    assert_eq!(location.unwrap_or_default(), redirected);
+}
+
 #[rstest]
 #[case::insecure_any(None, REDIRECT, StatusCode::FOUND)]
+#[case::userinfo(None, "http://evil.example@localhost:3000/cb", StatusCode::BAD_REQUEST)]
+#[case::userinfo_matching(
+    Some("http://*@localhost:*"),
+    "http://evil.example@localhost:3000/cb",
+    StatusCode::BAD_REQUEST
+)]
 #[case::matching(Some("http://localhost:*"), REDIRECT, StatusCode::FOUND)]
 #[case::not_matching(
     Some("http://localhost:*"),
