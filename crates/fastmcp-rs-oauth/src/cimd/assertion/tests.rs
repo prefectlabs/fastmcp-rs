@@ -412,6 +412,16 @@ impl Store for BrokenStore {
     fn delete(&self, _: &str, _: &str) -> impl Future<Output = Result<bool, StoreError>> + Send {
         ready(Err(broken()))
     }
+
+    fn put_if_absent(
+        &self,
+        _: &str,
+        _: &str,
+        _: Map<String, Value>,
+        _: Ttl,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send {
+        ready(Err(broken()))
+    }
 }
 
 #[rstest]
@@ -442,13 +452,11 @@ async fn a_failing_store_refuses_the_assertion_without_using_up_its_jti(#[case] 
 }
 
 #[tokio::test]
-async fn the_broken_store_cannot_delete_either() {
-    assert!(
-        BrokenStore { reads_fail: true }
-            .delete("c", "k")
-            .await
-            .is_err()
-    );
+async fn the_broken_store_cannot_delete_or_claim_either() {
+    let store = BrokenStore { reads_fail: true };
+    assert!(store.delete("c", "k").await.is_err());
+    let claimed = store.put_if_absent("c", "k", Map::new(), Ttl::Never).await;
+    assert!(claimed.is_err());
 }
 
 #[tokio::test]

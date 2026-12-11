@@ -129,6 +129,8 @@ async fn reports_a_file_that_is_not_an_entry() {
         err.to_string(),
         r#"the value of "k" in collection "c" cannot be read: its value is missing or not a JSON object"#
     );
+    let err = store.put_if_absent("c", "k", Map::new(), Ttl::Never).await;
+    assert!(matches!(err, Err(StoreError::Unreadable { .. })), "{err:?}");
     assert!(!store.delete("c", "k").await.unwrap());
     assert!(!dir.path().join("c/k.json").exists());
 }
@@ -155,6 +157,15 @@ async fn a_failed_put_leaves_no_temporary_file() {
     let (store, dir, _) = open();
     std::fs::create_dir_all(dir.path().join("c/k.json/inside")).unwrap();
     assert!(store.put("c", "k", Map::new(), Ttl::Never).await.is_err());
+    assert_eq!(files(dir.path()), BTreeSet::from(["c/k.json".to_owned()]));
+}
+
+#[tokio::test]
+async fn a_failed_put_if_absent_leaves_no_temporary_file() {
+    let (store, dir, _) = open();
+    std::fs::create_dir_all(dir.path().join("c/k.json/inside")).unwrap();
+    let result = store.put_if_absent("c", "k", Map::new(), Ttl::Never).await;
+    assert!(result.is_err());
     assert_eq!(files(dir.path()), BTreeSet::from(["c/k.json".to_owned()]));
 }
 
@@ -293,6 +304,8 @@ mod unix {
 
         assert!(refused(store.get("c", "k").await.unwrap_err()));
         let err = store.put("c", "k", Map::new(), Ttl::Never).await;
+        assert!(refused(err.unwrap_err()));
+        let err = store.put_if_absent("c", "k", Map::new(), Ttl::Never).await;
         assert!(refused(err.unwrap_err()));
         assert!(refused(store.delete("c", "k").await.unwrap_err()));
         store.cull().await.unwrap();

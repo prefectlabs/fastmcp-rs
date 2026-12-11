@@ -554,12 +554,14 @@ the `client-auth` feature, and governor for the `rate-limit` feature.
 - `fastmcp::protocol`, the rmcp protocol types this API uses,
   `fastmcp::http`, the `http` crate, and `fastmcp::CancellationToken`.
 - `fastmcp::store`, the key-value store a server keeps its own state in:
-  the `Store` trait, with `get`, `put` with a `Ttl`, and `delete`, which
+  the `Store` trait, with `get`, `put` with a `Ttl`, `delete`, which
   returns `true` to at most one caller and only for a value that had not
-  expired; `MemoryStore`; `AnyStore`, which holds any store behind one
-  type; `Collection<T>`, which stores one serde type and wraps a type whose
-  schema is not an object as `{"items": ...}`, as Python's
-  `PydanticAdapter` does; and `ManualClock`, which expires entries in tests
+  expired, and `put_if_absent`, which stores a value only when no live one
+  is there and returns `true` to at most one caller, in every store
+  (Python's stores have no such operation); `MemoryStore`; `AnyStore`,
+  which holds any store behind one type; `Collection<T>`, which stores one
+  serde type and wraps a type whose schema is not an object as
+  `{"items": ...}`, as Python's `PydanticAdapter` does; and `ManualClock`, which expires entries in tests
   without waiting.  A `Ttl::After` of zero is `StoreError::InvalidTtl`.
   The `testing` feature adds `store::testing::check_store`, the checks
   every store in the repository passes.

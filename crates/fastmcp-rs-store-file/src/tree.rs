@@ -44,36 +44,154 @@ pub(crate) fn read(root: &Dir, dir: &str, file: &str) -> io::Result<Option<Vec<u
 /// Writes `data` to `file` in collection `dir`, creating the directory,
 /// with permission 0700 on Unix, if it does not exist.
 pub(crate) fn write(root: &Dir, dir: &str, file: &str, data: &[u8]) -> io::Result<()> {
-    #[cfg_attr(not(unix), expect(unused_mut, reason = "only Unix sets a mode"))]
-    let mut builder = DirBuilder::new();
-    #[cfg(unix)]
-    cap_std::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    match root.create_dir_with(dir, &builder) {
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-        result => result?,
-    }
-    let dir = root.open_dir(dir)?;
+    let dir = create_collection(root, dir)?;
     let temp = temp_name();
-    let result = write_then_rename(&dir, &temp, file, data);
+    let result = write_temp(&dir, &temp, data).and_then(|()| dir.rename(&temp, &dir, file));
     if result.is_err() {
         let _ = dir.remove_file(&temp);
     }
     result
 }
 
-/// Writes `data` to the new file `temp`, syncs it, and renames it over
-/// `file`, so a reader sees the old entry or the new one, never part of
-/// either.
-fn write_then_rename(dir: &Dir, temp: &str, file: &str, data: &[u8]) -> io::Result<()> {
+/// The collection directory `name`, created with permission 0700 on Unix
+/// if it does not exist.
+fn create_collection(root: &Dir, name: &str) -> io::Result<Dir> {
+    #[cfg_attr(not(unix), expect(unused_mut, reason = "only Unix sets a mode"))]
+    let mut builder = DirBuilder::new();
+    #[cfg(unix)]
+    cap_std::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    match root.create_dir_with(name, &builder) {
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+        result => result?,
+    }
+    root.open_dir(name)
+}
+
+/// Writes `data` to the new file `temp` and syncs it, so that renaming or
+/// linking it to a key's name shows a reader the whole entry, never part of
+/// it.
+fn write_temp(dir: &Dir, temp: &str, data: &[u8]) -> io::Result<()> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     cap_std::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let mut out = dir.open_with(temp, &options)?;
     out.write_all(data)?;
-    out.sync_all()?;
-    drop(out);
-    dir.rename(temp, dir, file)
+    out.sync_all()
+}
+
+/// What [`put_if_absent`] did.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PutIfAbsent {
+    /// It stored the entry.
+    Stored,
+    /// An entry that had not expired was there.
+    Present,
+    /// A file that does not hold an entry document was there, for this
+    /// reason.
+    Unreadable(String),
+}
+
+/// Writes `data` to `file` in collection `dir` unless an entry that has
+/// not expired at `now` is there.
+///
+/// It writes a temporary file and hard-links it to `file`, which fails
+/// when a file is there, so of several callers at once only one links its
+/// file.  An expired entry in the way is claimed, as a delete claims it,
+/// and the link tried again.  The claim renames whatever is under `file`
+/// at that moment, which may be a live entry another caller linked after
+/// this one read the expired one; comparing the claimed file with the one
+/// it read tells the two apart, and a live entry is linked back.  Until it
+/// is, the key is empty, so a third caller can link its own entry in that
+/// moment, and then two callers have seen [`PutIfAbsent::Stored`].  That
+/// needs three callers racing over an entry that has just expired.
+pub(crate) fn put_if_absent(
+    root: &Dir,
+    dir: &str,
+    file: &str,
+    data: &[u8],
+    now: SystemTime,
+) -> io::Result<PutIfAbsent> {
+    let dir = create_collection(root, dir)?;
+    let temp = temp_name();
+    let result = write_temp(&dir, &temp, data).and_then(|()| link(&dir, &temp, file, now));
+    let _ = dir.remove_file(&temp);
+    result
+}
+
+/// Links `temp` to `file` until it is linked or a live entry is there.
+fn link(dir: &Dir, temp: &str, file: &str, now: SystemTime) -> io::Result<PutIfAbsent> {
+    loop {
+        match dir.hard_link(temp, dir, file) {
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            result => return result.map(|()| PutIfAbsent::Stored),
+        }
+        match existing(dir, file, now)? {
+            Existing::Live => return Ok(PutIfAbsent::Present),
+            Existing::Unreadable(reason) => return Ok(PutIfAbsent::Unreadable(reason)),
+            Existing::Replaceable(read) => replace_expired(dir, file, read.as_ref())?,
+        }
+    }
+}
+
+/// What is under a key's name.
+enum Existing {
+    Live,
+    /// A file that does not hold an entry document, and why.
+    Unreadable(String),
+    /// An entry that has expired, in this open file, or nothing, when
+    /// another call removed the file first.
+    Replaceable(Option<Handle>),
+}
+
+/// Reads `file`, and reports what it holds at `now`.
+fn existing(dir: &Dir, file: &str, now: SystemTime) -> io::Result<Existing> {
+    let mut open = match dir.open(file) {
+        Err(error) if missing(&error, cfg!(windows)) => return Ok(Existing::Replaceable(None)),
+        result => result?,
+    };
+    let mut data = Vec::new();
+    open.read_to_end(&mut data)?;
+    Ok(match Entry::from_document(&data) {
+        Err(reason) => Existing::Unreadable(reason),
+        Ok(entry) if entry.is_expired(now) => {
+            Existing::Replaceable(Some(Handle::from_file(open.into_std())?))
+        }
+        Ok(_) => Existing::Live,
+    })
+}
+
+/// Takes `file` away if it is still the expired file `read`, and links it
+/// back if it is another one.  With no `read`, the file is already gone.
+fn replace_expired(dir: &Dir, file: &str, read: Option<&Handle>) -> io::Result<()> {
+    let Some(read) = read else {
+        return Ok(());
+    };
+    let Some(claimed) = claim(dir, file)? else {
+        return Ok(());
+    };
+    if is_same(dir, &claimed, read)? == Some(false) {
+        restore(dir, &claimed, file)?;
+    }
+    remove_claimed(dir, &claimed).map(drop)
+}
+
+/// Whether the file `name` is the open file `read`, or `None` when another
+/// call took `name` first.
+fn is_same(dir: &Dir, name: &str, read: &Handle) -> io::Result<Option<bool>> {
+    match dir.open(name) {
+        Err(error) if missing(&error, cfg!(windows)) => Ok(None),
+        result => Ok(Some(Handle::from_file(result?.into_std())? == *read)),
+    }
+}
+
+/// Links the claimed file back to `file`, unless another call has put a
+/// file there since.
+fn restore(dir: &Dir, claimed: &str, file: &str) -> io::Result<()> {
+    match dir.hard_link(claimed, dir, file) {
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(()),
+        result => result,
+    }
 }
 
 /// Takes `file` in collection `dir` and returns what it held, or `None`
@@ -402,6 +520,91 @@ mod tests {
         assert!(super::remove_claimed(&dir, &claimed).unwrap());
         release.join().unwrap();
         assert!(!dir.exists(&claimed));
+    }
+
+    /// A collection directory holding `k.json`, an entry that expired a
+    /// second ago, and the time it is now.
+    fn expired_collection() -> (tempfile::TempDir, Dir, SystemTime) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = Dir::open_ambient_dir(tmp.path(), ambient_authority()).unwrap();
+        let now = SystemTime::now();
+        let ttl = Ttl::After(Duration::from_secs(1));
+        let entry = Entry::new(Map::new(), ttl, now - Duration::from_secs(2)).unwrap();
+        dir.write("k.json", entry.to_document()).unwrap();
+        (tmp, dir, now)
+    }
+
+    fn read_expired_handle(dir: &Dir, now: SystemTime) -> same_file::Handle {
+        super::read_expired(dir, OsStr::new("k.json"), now)
+            .unwrap()
+            .unwrap()
+    }
+
+    /// Another call replaces the expired entry with its own after this one
+    /// read it.  The claim takes the new file, which is not the one this
+    /// call read, so it goes back under the key.
+    #[test]
+    fn replacing_an_expired_entry_puts_back_a_file_another_call_linked() {
+        let (_tmp, dir, now) = expired_collection();
+        let read = read_expired_handle(&dir, now);
+        dir.write("new.tmp", "{\"theirs\": true}").unwrap();
+        dir.rename("new.tmp", &dir, "k.json").unwrap();
+
+        super::replace_expired(&dir, "k.json", Some(&read)).unwrap();
+
+        assert_eq!(dir.read_to_string("k.json").unwrap(), "{\"theirs\": true}");
+        assert_eq!(dir.entries().unwrap().count(), 1);
+    }
+
+    #[test]
+    fn replacing_an_expired_entry_removes_the_file_it_read() {
+        let (_tmp, dir, now) = expired_collection();
+        let read = read_expired_handle(&dir, now);
+
+        super::replace_expired(&dir, "k.json", Some(&read)).unwrap();
+
+        assert_eq!(dir.entries().unwrap().count(), 0);
+    }
+
+    #[test]
+    fn replacing_an_expired_entry_another_call_took_does_nothing() {
+        let (_tmp, dir, now) = expired_collection();
+        let read = read_expired_handle(&dir, now);
+        dir.remove_file("k.json").unwrap();
+
+        super::replace_expired(&dir, "k.json", Some(&read)).unwrap();
+
+        assert_eq!(dir.entries().unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_file_another_call_removed_is_replaceable_with_nothing_to_replace() {
+        let (_tmp, dir, now) = expired_collection();
+        dir.remove_file("k.json").unwrap();
+        let existing = super::existing(&dir, "k.json", now).unwrap();
+        assert!(matches!(existing, super::Existing::Replaceable(None)));
+        super::replace_expired(&dir, "k.json", None).unwrap();
+    }
+
+    /// On Windows a losing call can move a claimed file away from its
+    /// claimed name; the comparison then has nothing to compare.
+    #[test]
+    fn a_claimed_file_another_call_took_is_not_compared() {
+        let (_tmp, dir, now) = expired_collection();
+        let read = read_expired_handle(&dir, now);
+        assert_eq!(super::is_same(&dir, "gone.tmp", &read).unwrap(), None);
+    }
+
+    /// A third call can link its own entry while a live one this call
+    /// claimed by mistake is away from the key; that entry stays.
+    #[test]
+    fn a_restore_leaves_a_file_another_call_linked() {
+        let (_tmp, dir) = collection();
+        dir.write("claimed.tmp", "{\"mine\": true}").unwrap();
+
+        super::restore(&dir, "claimed.tmp", "k.json").unwrap();
+
+        assert_eq!(dir.read_to_string("k.json").unwrap(), "{}");
     }
 
     #[test]

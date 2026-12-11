@@ -384,8 +384,10 @@ Read `docs/skills.md`.
 ## Storage
 
 `fastmcp::store::Store` is a key-value store of JSON objects in named
-collections, with `get`, `put` with a `Ttl`, and `delete`, which returns
-`true` to at most one caller and only for a value that had not expired.
+collections, with `get`, `put` with a `Ttl`, `delete`, which returns
+`true` to at most one caller and only for a value that had not expired, and
+`put_if_absent`, which stores a value only when no live one is there and
+returns `true` to at most one caller.
 `MemoryStore` keeps entries in the process. `FileStore` (crate
 `fastmcp-rs-store-file`) and `RedisStore` (`fastmcp-rs-store-redis`) write
 the files and Redis keys Python FastMCP's stores write, and
