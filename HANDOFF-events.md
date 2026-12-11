@@ -77,6 +77,27 @@ from origin/main 191a305.  Crate: `crates/fastmcp-rs-events` (lib
    `cargo nextest run` five times.  Run `just` with
    `PATH=$HOME/.cargo/bin:$PATH`; build only in this worktree's target/.
 
+### The webhooks branch at handoff (82a5cac)
+
+Its own notes are in `HANDOFF-events-webhooks.md` on that branch.  Its
+last run, `cargo nextest run -p fastmcp-rs-events --all-features
+--no-fail-fast -E 'test(/webhook|canonical|sign|deliver|subscribe|records|post/) | binary(webhooks)'`,
+printed `114 tests run: 111 passed, 3 failed, 16 skipped`:
+
+1. `signatures_match_python`: Python's third vector has a secret longer
+   than the 24-64 byte check allows.
+2. The retry-window test expects 7 attempts and counts 6; the helper says
+   the test's arithmetic is wrong.
+3. The untrusted-certificate test gets `connection_refused`, not
+   `tls_error`: `post::failed` does not find the rustls error in
+   reqwest's error chain.
+
+Also left there: unit tests for `deliver` (sender limits) and `records`,
+and coverage (never run).  Decide which principal both streams and
+webhooks use: the webhook code has a Python-exact one (ASCII-escaped
+JSON, as `json.dumps` writes it); `extension::principal` does not escape.
+Pick the Python-exact one and use it for stream limits too.
+
 ## State of each check
 
 - `cargo nextest run -p fastmcp-rs-events --no-fail-fast` → 138 passed
