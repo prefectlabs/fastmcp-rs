@@ -21,7 +21,13 @@ use rstest::rstest;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use support::{connection, redis_url, unique};
+use support::{redis_url, unique};
+
+/// A connection for commands the log does not send.
+async fn connection(url: &str) -> redis::aio::MultiplexedConnection {
+    let client = redis::Client::open(url).unwrap();
+    client.get_multiplexed_async_connection().await.unwrap()
+}
 
 fn object(value: Value) -> JsonObject {
     let Value::Object(object) = value else {

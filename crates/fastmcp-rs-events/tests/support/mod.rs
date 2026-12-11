@@ -25,12 +25,6 @@ pub(crate) fn redis_url() -> Option<String> {
     url
 }
 
-/// A connection for commands the log does not send.
-pub(crate) async fn connection(url: &str) -> redis::aio::MultiplexedConnection {
-    let client = redis::Client::open(url).unwrap();
-    client.get_multiplexed_async_connection().await.unwrap()
-}
-
 /// A key prefix that no other test or run uses.
 pub(crate) fn unique() -> String {
     format!("redislogtest_{:016x}", rand::random::<u64>())

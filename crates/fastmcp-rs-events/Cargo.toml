@@ -52,6 +52,10 @@ redis = { workspace = true, features = ["tokio-comp", "streams"] }
 name = "redis_log"
 required-features = ["redis"]
 
+[[test]]
+name = "interop_redis_python"
+required-features = ["redis"]
+
 [lints]
 workspace = true
 
