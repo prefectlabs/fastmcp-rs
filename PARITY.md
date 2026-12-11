@@ -40,7 +40,7 @@ for what landed.
 | 18 | Context surface | landed 5adaa7b | Request context, in-process calls, redaction |
 | 19 | Manifest | landed 191a305 | `Server::manifest` (inspect JSON) |
 | 20a | `OAuthProxy`, `OidcProxyBuilder` | landed a09198a | Token swap, refresh, revocation |
-| 20b | Consent and `Store::put_if_absent` | in progress, branch `consent` | Consent page, identity assertion (SEP-990), atomic create-only store op |
+| 20b | Consent and `Store::put_if_absent` | built on branch `consent-ready`; security review passed, CI pending | Consent page, identity assertion (SEP-990), atomic create-only store op |
 | 21 | Transforms | in progress, branch `transforms` | `add_transform`, tool transforms, search, as-tools |
 | 22 | Visibility and versioning | not started | enable/disable, versions |
 | 23 | Proxy | not started | `create_proxy`, feature `proxy` |
@@ -62,7 +62,7 @@ progress.
 | Branch | Workstream | State at handoff |
 | --- | --- | --- |
 | `otel` | 16 telemetry | Complete and checked; draft PR #14 needs the review findings settled, a rebase onto main, and a fresh CI probe. |
-| `consent` | 20b consent, store `put_if_absent` | Built; the oauth crate's tests pass.  `just check`, conformance and interop not run. |
+| `consent-ready` | 20b consent, store `put_if_absent` | Integrated with the latest landed main; independent security review passed, draft-PR CI pending. |
 | `transforms` | 21 transforms | Does not compile (19 errors after the last edits).  Core lookup was tested before them. |
 | `tasks` | 24 tasks on docket-rs | The crate's tests pass; coverage, conformance fixtures and docs left.  Does not advertise `execution.taskSupport` yet: resolve before landing. |
 | `events` | 27 events | Core extension and Redis log merged, Python interop passes, 97.9% lines.  Webhooks not merged yet. |
