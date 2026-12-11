@@ -11,7 +11,7 @@
     reason = "test helpers fail the test the same way the tests do"
 )]
 
-use std::process::Stdio;
+use std::{process::Stdio, time::Duration};
 
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
@@ -48,18 +48,25 @@ async fn listening(stderr: ChildStderr) {
 /// Starts the server, sends it `signal` once it listens, and returns
 /// whether the signal was sent and whether the server then exited with
 /// success.
+///
+/// The server also stops when its standard input closes, and `Child::wait`
+/// closes it, so the test holds standard input open until the server has
+/// exited.  Otherwise the server could stop on either, and the test would
+/// pass without the signal having stopped it.
 async fn stopped_by(signal: &str) -> (bool, bool) {
     let mut child = testserver().spawn().unwrap();
     listening(child.stderr.take().unwrap()).await;
     let pid = child.id().unwrap().to_string();
+    let stdin = child.stdin.take();
 
     let sent = Command::new("kill")
         .args(["-s", signal, &pid])
         .status()
         .await;
-    let exited = child.wait().await;
+    let exited = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
+    drop(stdin);
 
-    (sent.unwrap().success(), exited.unwrap().success())
+    (sent.unwrap().success(), exited.unwrap().unwrap().success())
 }
 
 #[tokio::test]
