@@ -54,8 +54,9 @@ test:
     bash scripts/with-redis.sh cargo nextest run --workspace --all-targets --all-features --locked
     cargo test --workspace --doc --all-features --locked
 
-# With no Redis server, outside CI, the Redis store's tests skip, so its
-# crate is left out of the gate, with a message; in CI that is an error.
+# With no Redis server, outside CI, the Redis tests skip, so the Redis store
+# crate and the events crate's Redis log are left out of the gate, with a
+# message; in CI that is an error.
 # Measure line coverage, list any uncovered lines, and fail below the threshold.
 cov:
     bash scripts/with-redis.sh {{ just_executable() }} _cov
@@ -69,8 +70,8 @@ _cov:
             echo "just cov: CI needs FASTMCP_TEST_REDIS_URL or docker for the Redis store's tests" >&2
             exit 1
         fi
-        echo "just cov: no Redis server, so crates/fastmcp-rs-store-redis is not gated" >&2
-        ignore="${ignore%)}|crates/fastmcp-rs-store-redis/)"
+        echo "just cov: no Redis server, so crates/fastmcp-rs-store-redis and the events crate's Redis log are not gated" >&2
+        ignore="${ignore%)}|crates/fastmcp-rs-store-redis/|crates/fastmcp-rs-events/src/redis_log\.rs)"
     fi
     cargo llvm-cov nextest --workspace --all-features --locked \
         --ignore-filename-regex "$ignore" \
