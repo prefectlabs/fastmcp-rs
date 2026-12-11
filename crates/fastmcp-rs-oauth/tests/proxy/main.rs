@@ -8,6 +8,7 @@
 )]
 
 mod callback;
+mod consent;
 mod failures;
 mod flow;
 mod hooks;

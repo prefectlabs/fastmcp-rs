@@ -14,8 +14,7 @@ fn without_patterns(builder: OAuthProxyBuilder) -> OAuthProxyBuilder {
 
 #[rstest]
 #[case::no_patterns(without_patterns, "needs allowed_client_redirect_uris")]
-#[case::consent_required(|b: OAuthProxyBuilder| b.consent(Consent::Required), "consent page is not available")]
-#[case::consent_remembered(|b: OAuthProxyBuilder| b.consent(Consent::Remember), "consent page is not available")]
+#[case::external_consent_without_patterns(|b: OAuthProxyBuilder| without_patterns(b.consent(Consent::External)), "needs allowed_client_redirect_uris")]
 #[tokio::test]
 async fn the_proxy_refuses_options_it_cannot_serve_safely(
     #[case] change: fn(OAuthProxyBuilder) -> OAuthProxyBuilder,
@@ -263,7 +262,10 @@ async fn a_code_is_redeemed_only_at_the_proxy_and_resource_that_issued_it(
 #[tokio::test]
 async fn a_client_state_is_kept_only_up_to_four_kib(#[case] length: usize, #[case] error: &str) {
     let env = Env::start().await;
-    let proxy = env.serve(env.builder());
+    let proxy = env.serve(
+        env.builder()
+            .allowed_client_redirect_uris(["http://localhost:*"]),
+    );
     let client_id = proxy.register().await;
     let (challenge, state) = (challenge(VERIFIER), "s".repeat(length));
     let form = [

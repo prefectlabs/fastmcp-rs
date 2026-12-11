@@ -90,6 +90,7 @@ fn panicking<'a>(env: &'a Env, hook: &'static str) -> (Proxy<'a>, Arc<AtomicBool
     };
     let builder = env
         .builder()
+        .allowed_client_redirect_uris(["http://localhost:*"])
         .hooks(hooks)
         .access_token_expiry(Duration::from_secs(7200));
     (env.serve(builder), armed)
