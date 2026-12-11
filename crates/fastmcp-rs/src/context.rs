@@ -503,7 +503,11 @@ impl Context {
     }
 
     pub(crate) fn request_state_ttl(&self) -> Duration {
-        self.inner.server.read().options.request_state_ttl
+        let sink = match &self.inner.source {
+            Source::Detached { sink, .. } => sink.request_state_ttl(),
+            Source::Live(_) => None,
+        };
+        sink.unwrap_or_else(|| self.inner.server.read().options.request_state_ttl)
     }
 
     /// Whether the server hides the text of unexpected errors from

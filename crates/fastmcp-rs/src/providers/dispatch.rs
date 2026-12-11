@@ -9,6 +9,7 @@ use futures::future::join_all;
 use super::{Answer, DynProvider, Entry};
 use crate::{
     Context, ProtocolError, ServerHandle,
+    auth::Access,
     context::Incoming,
     middleware::RequestError,
     protocol::{
@@ -16,6 +17,7 @@ use crate::{
         ReadResourceRequestParams, ReadResourceResponse, Resource, ResourceTemplate, Tool,
     },
     resources::serve::Listed,
+    tools::FoundTool,
 };
 
 /// A provider's list method, as a function the merge can call on each.
@@ -163,6 +165,28 @@ pub(crate) async fn found_tool(server: &ServerHandle, name: &str, ctx: &Context)
         if let Some(tool) = looked_up(entry, name, ctx).await {
             return Some(tool);
         }
+    }
+    None
+}
+
+/// The tool `name` that a call reaches through `server`'s providers, as
+/// [`call_tool`] routes it, with the task configuration its provider
+/// gives it, or `None` when the call would answer as an unknown tool.
+pub(crate) async fn found_with_task(
+    server: &ServerHandle,
+    access: &Access,
+    name: &str,
+    ctx: &Context,
+) -> Option<FoundTool> {
+    for entry in server.providers().list() {
+        let Some(definition) = looked_up(entry, name, ctx).await else {
+            continue;
+        };
+        if !crate::tools::serve::layers_allow(server, access, &definition) {
+            return None;
+        }
+        let task = entry.provider.tool_task_config(name, ctx).await;
+        return Some(FoundTool { definition, task });
     }
     None
 }

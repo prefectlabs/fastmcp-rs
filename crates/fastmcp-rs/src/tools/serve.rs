@@ -2,7 +2,9 @@
 
 use std::borrow::Cow;
 
-use super::Tool;
+use serde_json::Value;
+
+use super::{TaskConfig, Tool};
 use crate::{
     Context, ProtocolError, ServerHandle,
     auth::{Access, Component, Guarded, Listing},
@@ -11,7 +13,8 @@ use crate::{
     extension::ToolCallNext,
     middleware::{InjectedCall, RequestError},
     protocol::{
-        self, CallToolRequestParams, CallToolResponse, ListToolsResult, PaginatedRequestParams,
+        self, CallToolRequestParams, CallToolResponse, JsonObject, ListToolsResult,
+        PaginatedRequestParams,
     },
     server::{
         Options,
@@ -134,6 +137,85 @@ impl ServerHandle {
     }
 }
 
+/// A tool as a `tools/call` by the context's caller would reach it, which
+/// [`ServerHandle::find_tool`] returns.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct FoundTool {
+    /// The tool's definition, under the name the call used.
+    pub definition: protocol::Tool,
+    /// How the tool's calls run as background tasks.
+    pub task: TaskConfig,
+}
+
+impl FoundTool {
+    /// What is wrong with `arguments` for the tool's input schema, in the
+    /// words of the error a call with them would get, or `None` when the
+    /// check finds nothing.  It checks types, enums, bounds, required
+    /// arguments, and arguments a closed schema does not name, so a call
+    /// it passes can still fail to deserialize.
+    pub fn argument_problem(&self, arguments: Option<&JsonObject>) -> Option<String> {
+        let arguments = Value::Object(arguments.cloned().unwrap_or_default());
+        super::args::mismatch(&arguments, &self.definition.input_schema)
+            .map(|reason| format!("invalid arguments: {reason}"))
+    }
+}
+
+impl ServerHandle {
+    /// The tool that a `tools/call` of `name` from `ctx`'s caller would
+    /// run, found the way the call routes: the server's own tool, unless
+    /// its checks hide it from the caller, which answers as an unknown
+    /// tool, or an `AuthMiddleware` denies it, which sends the call on to
+    /// the providers; else the first provider's whose lookup finds one,
+    /// through mounted servers, namespaces, and renames.  `None` is what
+    /// the call would answer as an unknown tool.
+    ///
+    /// The tasks extension reads it before it makes a task, so that a
+    /// hidden tool answers a task call as an unknown one does.
+    pub async fn find_tool(&self, name: &str, ctx: &Context) -> Option<FoundTool> {
+        let access = Access::of(ctx);
+        let own = self.read().tools.get(name).cloned();
+        if let Some(tool) = own.filter(|tool| tool.runnable_by(self, &access)) {
+            let definition = tool.definition().clone();
+            return Some(FoundTool {
+                definition,
+                task: tool.task_config(),
+            });
+        }
+        let hidden = self.read().tools.get(name).cloned();
+        if hidden.is_some_and(|tool| !tool.visible_to(&access)) {
+            return None;
+        }
+        crate::providers::found_with_task(self, &access, name, ctx).await
+    }
+
+    /// Answers a `tools/call` with `ctx`, a [detached](Context::detached)
+    /// context, as the server answers a client's call after its middleware
+    /// and interceptors: it runs [`call_tool`](Self::call_tool) as the
+    /// context's caller, so the tool's checks and every `AuthMiddleware`'s
+    /// apply to the snapshot's access token, and a tool's failure becomes
+    /// a result with `isError: true`, its text hidden when the server
+    /// masks error details.
+    ///
+    /// A background task runs each round of a call with it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the call's protocol error, such as an unknown tool's.
+    pub async fn answer_tool_call(
+        &self,
+        params: CallToolRequestParams,
+        ctx: Context,
+    ) -> Result<CallToolResponse, ProtocolError> {
+        let name = params.name.clone();
+        let request = Incoming::method(Cow::Borrowed("tools/call")).on(&name, None);
+        let ctx = ctx.for_call(request);
+        let caller = Access::of(&ctx);
+        let called = crate::auth::with_caller(caller, self.call_tool(params, ctx.clone())).await;
+        called.or_else(|error| error.into_tool_response(&ctx))
+    }
+}
+
 /// The definition of the tool named `name`, when the caller of `access`
 /// may run it: its own checks and every `AuthMiddleware`'s allow it.
 pub(crate) fn runnable(
@@ -201,7 +283,7 @@ impl Tool {
     /// Whether the caller of `access` may run this tool: its own checks
     /// and every `AuthMiddleware` on `server` allow it.  The checks run
     /// user code, so the caller must not hold the registry's lock.
-    fn runnable_by(&self, server: &ServerHandle, access: &Access) -> bool {
+    pub(crate) fn runnable_by(&self, server: &ServerHandle, access: &Access) -> bool {
         self.visible_to(access) && layers_allow(server, access, self.definition())
     }
 }

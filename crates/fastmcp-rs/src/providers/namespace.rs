@@ -13,6 +13,7 @@ use crate::{
         GetPromptResponse, Prompt, ReadResourceRequestParams, ReadResourceResponse, Resource,
         ResourceContents, ResourceTemplate, Tool,
     },
+    tools::TaskConfig,
 };
 
 /// A prefix on the names and URIs of a provider's components, so that two
@@ -138,6 +139,13 @@ impl Provider for Namespaced {
             tool.name = Cow::Owned(name.to_owned());
             tool
         }))
+    }
+
+    async fn tool_task_config(&self, name: &str, ctx: &Context) -> TaskConfig {
+        match self.namespace.inner_name(name) {
+            Some(inner) => self.inner.tool_task_config(inner, ctx).await,
+            None => TaskConfig::forbidden(),
+        }
     }
 
     async fn call_tool(

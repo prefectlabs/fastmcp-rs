@@ -1112,9 +1112,22 @@ dependencies = [
 name = "fastmcp-rs-tasks"
 version = "0.1.0"
 dependencies = [
+ "axum",
+ "base64 0.23.1",
  "docket-rs",
  "fastmcp-rs",
+ "futures",
+ "http-body-util",
+ "rand 0.10.5",
+ "redis",
+ "rmcp",
+ "rstest",
+ "schemars",
+ "serde",
+ "serde_json",
  "tokio",
+ "tower",
+ "tracing",
 ]
 
 [[package]]

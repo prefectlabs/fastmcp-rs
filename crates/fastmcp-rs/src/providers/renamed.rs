@@ -12,6 +12,7 @@ use crate::{
         CallToolRequestParams, CallToolResponse, GetPromptRequestParams, GetPromptResponse, Prompt,
         ReadResourceRequestParams, ReadResourceResponse, Resource, ResourceTemplate, Tool,
     },
+    tools::TaskConfig,
 };
 
 /// `provider` with each tool that `names` maps from served under its new
@@ -81,6 +82,13 @@ impl Provider for Renamed {
         };
         let tool = self.inner.get_tool(inner, ctx).await?;
         Ok(tool.map(|tool| self.outer(tool)))
+    }
+
+    async fn tool_task_config(&self, name: &str, ctx: &Context) -> TaskConfig {
+        match self.inner_name(name) {
+            Some(inner) => self.inner.tool_task_config(inner, ctx).await,
+            None => TaskConfig::forbidden(),
+        }
     }
 
     async fn call_tool(
