@@ -62,12 +62,12 @@ pub use log::{EventLog, LogEntry, LogRead, Record};
 pub use memory_log::{DEFAULT_BUFFER, MemoryLog};
 pub use source::EventFeed;
 pub use types::{Batch, Event, EventType, Payload, Poll};
-pub use webhooks::Webhooks;
+pub use webhooks::{
+    SECRET_PREFIX, SUBSCRIPTION_ID_HEADER, TIMESTAMP_TOLERANCE, WEBHOOK_ID_HEADER,
+    WEBHOOK_SIGNATURE_HEADER, WEBHOOK_TIMESTAMP_HEADER, WebhookVerificationError, Webhooks,
+    new_webhook_secret, verify_webhook,
+};
 
-// Linked for the webhook sender and the Redis log, which use them.
-use fastmcp_auth as _;
-use hmac as _;
+// Linked for the Redis log, which uses it.
 #[cfg(feature = "redis")]
 use redis as _;
-use reqwest as _;
-use sha2 as _;
