@@ -196,12 +196,16 @@ impl ConsentSettings {
     /// `SameSite=Lax` so the browser sends it on the upstream provider's
     /// redirect back, `Path=/` as `__Host-` requires, and `Secure` over
     /// HTTPS.  A negative `max_age` expires the cookie.
+    #[expect(
+        clippy::expect_used,
+        reason = "cookie names and values use header-safe alphabets"
+    )]
     fn set_cookie(&self, name: &str, value: &str, max_age: i64) -> HeaderValue {
         let secure = if self.https { "; Secure" } else { "" };
         let cookie =
             format!("{name}={value}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Lax{secure}");
         // Names and values are base64, hex, and fixed text.
-        HeaderValue::from_str(&cookie).unwrap_or_else(|_| HeaderValue::from_static(""))
+        HeaderValue::from_str(&cookie).expect("consent cookie is header-safe")
     }
 
     /// A `Set-Cookie` header that removes the consent cookie `name`.
@@ -269,9 +273,11 @@ pub(crate) fn unbound() -> Response {
 }
 
 /// HMAC-SHA256 of `message` with `key`.
+#[expect(clippy::expect_used, reason = "HMAC accepts keys of any length")]
 fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
     // HMAC takes a key of any length.
-    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key).unwrap_or_else(|_| unreachable!());
+    let mut mac =
+        <Hmac<Sha256> as KeyInit>::new_from_slice(key).expect("HMAC accepts keys of any length");
     mac.update(message);
     mac.finalize().into_bytes().into()
 }

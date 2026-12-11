@@ -80,7 +80,8 @@ use tree::PutIfAbsent;
 /// several callers deleting a key at once at most one gets `true`, and only
 /// for an entry that had not expired.  A `put_if_absent` links its file to
 /// the key's name, which fails when a file is there, under a root-wide
-/// filesystem lock that serializes create-only writes across processes.
+/// filesystem lock that also serializes ordinary puts and culling of an
+/// expired entry across processes.
 #[derive(Debug)]
 pub struct FileStore {
     /// The root directory, held open for the life of the store.

@@ -198,7 +198,9 @@ name of its own, so only one deleter gets it.  A `put_if_absent` writes a
 temporary file and hard-links it to the key's name, which fails when a file
 is there.  A root-wide filesystem lock spans inspection, removal of an
 expired entry, and the link, so separate processes sharing the directory
-cannot both create a live entry.  The lock lives in
+cannot both create a live entry.  Ordinary puts and cull's comparison and
+removal also use this lock, so cull cannot remove a newly written entry.
+The lock lives in
 `.fastmcp-put-if-absent.lock`; if it stays busy for 30 seconds, the call
 returns an I/O timeout error.  Each operation runs to the end on tokio's
 blocking thread pool, even when its caller stops waiting,

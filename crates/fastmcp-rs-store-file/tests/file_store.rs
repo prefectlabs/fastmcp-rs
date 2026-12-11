@@ -209,10 +209,57 @@ async fn an_unusable_put_lock_fails_closed_and_leaves_no_entry() {
     let result = store
         .put_if_absent("c", "jti", Map::new(), Ttl::Never)
         .await;
+    let ordinary = store.put("c", "ordinary", Map::new(), Ttl::Never).await;
 
     assert!(matches!(result, Err(StoreError::Io(_))), "{result:?}");
+    assert!(matches!(ordinary, Err(StoreError::Io(_))), "{ordinary:?}");
     assert_eq!(store.get("c", "jti").await.unwrap(), None);
+    assert_eq!(store.get("c", "ordinary").await.unwrap(), None);
     assert!(files(dir.path()).is_empty());
+}
+
+#[tokio::test]
+async fn a_contended_put_if_absent_times_out_without_claiming_the_key() {
+    let (store, dir, _) = open();
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.path().join(".fastmcp-put-if-absent.lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+
+    let result = store
+        .put_if_absent("jtis", "used", Map::new(), Ttl::Never)
+        .await;
+
+    assert!(
+        matches!(result, Err(StoreError::Io(error)) if error.kind() == std::io::ErrorKind::TimedOut)
+    );
+    assert_eq!(store.get("jtis", "used").await.unwrap(), None);
+    assert!(files(dir.path()).is_empty());
+}
+
+#[tokio::test]
+async fn cull_keeps_an_expired_entry_when_the_mutation_lock_is_unusable() {
+    let (store, dir, clock) = open();
+    store
+        .put(
+            "c",
+            "expired",
+            Map::new(),
+            Ttl::After(Duration::from_secs(1)),
+        )
+        .await
+        .unwrap();
+    clock.advance(Duration::from_secs(2));
+    std::fs::remove_file(dir.path().join(".fastmcp-put-if-absent.lock")).unwrap();
+    std::fs::create_dir(dir.path().join(".fastmcp-put-if-absent.lock")).unwrap();
+
+    store.cull().await.unwrap();
+
+    assert!(files(dir.path()).contains("c/expired.json"));
 }
 
 #[tokio::test]

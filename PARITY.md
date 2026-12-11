@@ -35,12 +35,12 @@ for what landed.
 | 13 | Component metadata, `AppConfig` | landed ba00f73 | Metadata, file resources, output wrapping |
 | 14 | Composition | landed 2f83d51 | Providers, `mount`, namespaces |
 | 15 | Auth checks | landed bfa3e96 | `require_scopes`, `require_roles`, `restrict_tag`, `AuthMiddleware` |
-| 16 | Telemetry | built on branch `otel` at 7716b40; rebase and review before landing | Spans, `fastmcp-rs-otel`; review `otel` findings 1 to 6 first (see Open items) |
+| 16 | Telemetry | reviewed on branch `telemetry-ready`; CI and landing pending | Spans, `fastmcp-rs-otel`, usage histogram |
 | 17 | Built-in middleware, tool timeout | landed 1d3383b | Logging, timing, retry, rate limit, tool timeouts |
 | 18 | Context surface | landed 5adaa7b | Request context, in-process calls, redaction |
 | 19 | Manifest | landed 191a305 | `Server::manifest` (inspect JSON) |
 | 20a | `OAuthProxy`, `OidcProxyBuilder` | landed a09198a | Token swap, refresh, revocation |
-| 20b | Consent and `Store::put_if_absent` | built on branch `consent-ready`; security review passed, CI pending | Consent page, identity assertion (SEP-990), atomic create-only store op |
+| 20b | Consent and `Store::put_if_absent` | reviewed on branch `consent-ready`; CI and landing pending | Consent page, identity assertion (SEP-990), atomic create-only store op |
 | 21 | Transforms | in progress, branch `transforms` | `add_transform`, tool transforms, search, as-tools |
 | 22 | Visibility and versioning | not started | enable/disable, versions |
 | 23 | Proxy | not started | `create_proxy`, feature `proxy` |
@@ -61,8 +61,8 @@ progress.
 
 | Branch | Workstream | State at handoff |
 | --- | --- | --- |
-| `otel` | 16 telemetry | Complete and checked; draft PR #14 needs the review findings settled, a rebase onto main, and a fresh CI probe. |
-| `consent-ready` | 20b consent, store `put_if_absent` | Integrated with the latest landed main; independent security review passed, draft-PR CI pending. |
+| `telemetry-ready` | 16 telemetry | Review passed; run CI and land. The old draft PR #14 is superseded. |
+| `consent-integrated` | 20b consent, store `put_if_absent` | Consent review passed; combined telemetry and consent tree awaits independent review and CI. |
 | `transforms` | 21 transforms | Does not compile (19 errors after the last edits).  Core lookup was tested before them. |
 | `tasks` | 24 tasks on docket-rs | The crate's tests pass; coverage, conformance fixtures and docs left.  Does not advertise `execution.taskSupport` yet: resolve before landing. |
 | `events` | 27 events | Core extension and Redis log merged, Python interop passes, 97.9% lines.  Webhooks not merged yet. |
@@ -81,7 +81,7 @@ conformance at or above its current pass count with its baseline OK, interop
 passing, five shuffled `cargo nextest run` repeats, docs, skill reference
 and CHANGELOG updated.
 
-### 16. Telemetry (built; land it)
+### 16. Telemetry (reviewed; land it)
 
 Python: `S/telemetry.py`, `S/server/telemetry.py`, `S/client/telemetry.py`,
 `S/server/middleware/usage.py`.  Scope `fastmcp` with no version; modes
@@ -95,26 +95,14 @@ for list, call, read, get, `skills/*`, `tasks/*`, `events/*`.  `_meta` carries
 event.  One metric with `UsageMiddleware` only: histogram
 `mcp.server.operation.duration` in seconds for `tools/call` and
 `prompts/get`.  The Go version is `otel/` (a nested module) and `telemetry.go`.
-Landing steps: rebase `otel` onto main, settle the review findings, run the
-draft-PR probe, then push.  Review findings to settle (from
-`review-rs-otel`, the findings are against the `otel` branch):
-1. `resources/read` builds every fixed resource's definition even with no
-   telemetry registered; make it lazy.
-2. A span the OpenTelemetry layer drops still splits a request into two
-   SERVER spans.
-3. A claimed route that is dropped never releases its claim.
-4. The `AtomicBool` claim misbehaves with several routes in one request.
-5. `propagation_only` works only on a `Registry`-based subscriber and fails
-   silently otherwise: document it or make it fail loudly.
-6. The plan's metric (`mcp.server.operation.duration` through
-   `UsageMiddleware`) is not delivered; add it.
-Also: masking follows the span's owning server (Python's behaviour), so a
-parent that masks and a child that does not leaks child text onto child
-spans; docs say to mask on every server.  `masked_for_parent` logs the
-unmasked child error with `tracing::warn!` inside the request span; otel
-drops fastmcp and rmcp log events from span export, but any other
-subscriber still receives it.  Never log unmasked error text inside a span
-that telemetry exports.
+The review findings are resolved: resource definitions remain lazy, the
+request owns its one SERVER span, retries and concurrent attempts share it,
+the usage histogram is present, and panic paths record the wire error.
+`propagation_only` requires a `tracing_subscriber::Registry`-based
+subscriber; `docs/telemetry.md` states that limitation. Masking follows
+each span's owning server, as in Python. Set `mask_error_details(true)` on
+each mounted server whose spans should hide unexpected error text. The
+masked child logs the component name when its error crosses a mount.
 
 ### 20b. Consent and identity assertion
 
@@ -149,10 +137,10 @@ classes the Go review found (each needs a test here):
   an ID-JAG's scopes are not limited to the valid scopes; the remembered
   decision key merges some redirect URIs on one host.
 - The confused-deputy case: a callback without the binding cookie fails.
-Secure default (decisions): until consent ships, the proxy refuses
-`ConsentExternal` and `ConsentDisabled` when no allowed redirect patterns are
+Secure default (decisions): the proxy refuses `Consent::External` and
+`Consent::Disabled` when no allowed redirect patterns are
 set unless an explicit insecure option is given.  Acceptance: a dedicated
-security review by an agent that did not write it.
+security review by an agent that did not write it (passed on `consent-ready`).
 
 ### 21. Transforms
 
