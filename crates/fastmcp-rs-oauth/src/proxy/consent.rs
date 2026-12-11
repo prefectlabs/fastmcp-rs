@@ -253,10 +253,8 @@ impl ConsentSettings {
                 .is_some_and(|payload| bool::from(payload.as_bytes().ct_eq(token.as_bytes())))
         });
         if !bound {
-            tracing::warn!(
-                txn_id = %transaction.txn_id,
-                "Consent binding cookie missing or invalid (possible confused deputy attack)"
-            );
+            let txn_id = &transaction.txn_id;
+            tracing::warn!(%txn_id, "Consent binding cookie missing or invalid");
         }
         bound
     }
@@ -494,10 +492,8 @@ impl ConsentHandler<'_> {
     ) -> Option<Response> {
         let site = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok());
         if !matches!(site, Some("same-origin" | "same-site" | "none")) {
-            tracing::info!(
-                txn_id = %transaction.txn_id,
-                "Silent consent skipped: the request came from another site, or did not say"
-            );
+            let txn_id = &transaction.txn_id;
+            tracing::info!(%txn_id, "Silent consent skipped: the request is not same-site");
             return None;
         }
         let key = consent_key(
@@ -533,10 +529,8 @@ impl ConsentHandler<'_> {
         let state = states.get(&settings.state_cookie(csrf_token));
         let same = state.is_some_and(|(txn, _)| same_text(txn, &transaction.txn_id));
         if !same {
-            tracing::warn!(
-                txn_id = %transaction.txn_id,
-                "CSRF double-submit check failed (possible cross-site consent forgery)"
-            );
+            let txn_id = &transaction.txn_id;
+            tracing::warn!(%txn_id, "CSRF double-submit check failed (cross-site forgery?)");
             return consent_error(
                 StatusCode::FORBIDDEN,
                 "Authorization session mismatch. Please try authenticating again.",

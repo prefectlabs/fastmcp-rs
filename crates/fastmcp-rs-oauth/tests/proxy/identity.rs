@@ -125,7 +125,9 @@ async fn an_assertion_gets_a_short_lived_token_for_its_subject() {
     assert_eq!(proxy.verify(&token).await, "alice");
 }
 
-/// A change to an assertion's claims that the proxy refuses.
+/// A change to an assertion's claims, given the time now.
+type Change = Box<dyn Fn(&mut Value, i64)>;
+
 fn without(name: &'static str) -> impl Fn(&mut Value, i64) {
     move |claims, _| {
         claims.as_object_mut().unwrap().remove(name);
@@ -165,9 +167,7 @@ fn at(name: &'static str, offset: i64) -> impl Fn(&mut Value, i64) {
     claims["scp"] = json!(["notes:read", 1]);
 }))]
 #[tokio::test]
-async fn an_assertion_with_unacceptable_claims_is_refused(
-    #[case] change: Box<dyn Fn(&mut Value, i64)>,
-) {
+async fn an_assertion_with_unacceptable_claims_is_refused(#[case] change: Change) {
     let env = Env::start().await;
     let idp = FakeIdp::start().await.unwrap();
     let config = trusting(&idp).required_scopes(["notes:read"]);
@@ -632,4 +632,24 @@ async fn a_store_that_fails_while_revoking_fails_the_revocation() {
         "{}",
         revoked.body
     );
+}
+
+#[tokio::test]
+async fn an_issuer_whose_document_names_no_keys_is_refused() {
+    let env = Env::start().await;
+    let idp = FakeIdp::start().await.unwrap();
+    let issuer = env.upstream.issuer();
+    let mut document: Value = serde_json::from_str(&discovery(&env, &idp)).unwrap();
+    document.as_object_mut().unwrap().remove("jwks_uri");
+    env.upstream
+        .script(|s| s.discovery = Some((200, document.to_string())));
+    let config = IdentityAssertion::new([issuer.clone()]).public_clients(true);
+    let proxy = env.serve(env.builder().identity_assertion(config));
+    let client_id = proxy.register().await;
+    let mut claims = claims(&env, &idp, &client_id);
+    claims["iss"] = json!(issuer);
+
+    let answer = present(&proxy, &client_id, &assertion(&idp, &claims), &[]).await;
+
+    assert_eq!(refused(&answer), invalid());
 }

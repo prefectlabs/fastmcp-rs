@@ -706,3 +706,19 @@ async fn a_store_that_fails_on_the_consent_page_shows_a_fixed_message(
     );
     assert!(!answer.body.contains("the store is down"));
 }
+
+#[tokio::test]
+async fn a_submission_whose_token_another_request_spent_first_is_refused() {
+    let env = Env::start().await;
+    let store = FaultyStore::new(env.store.clone());
+    let builder = env.builder().store(AnyStore::new(store.clone()));
+    let proxy = env.serve(builder.consent(Consent::Required));
+    let client_id = proxy.register().await;
+    let mut browser = Browser::default();
+    let rendered = render(&proxy, &mut browser, &client_id).await;
+    store.fault("delete", "mcp-consent-csrf-tokens", 0, Fault::Lose);
+
+    let answer = submit(&proxy, &mut browser, &rendered, "approve").await;
+
+    assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{}", answer.body);
+}

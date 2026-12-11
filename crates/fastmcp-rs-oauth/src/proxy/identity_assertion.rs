@@ -21,7 +21,7 @@ use fastmcp_auth::{Algorithm, JwtVerifier};
 use serde_json::{Map, Value};
 use tokio::sync::Mutex;
 
-use super::{Core, failed, py_time, token_urlsafe};
+use super::{Core, exchange::routed, failed, py_time, token_urlsafe};
 use crate::{
     ClientInfo, ConfigError, IdentityAssertionParams, ProviderError, TokenError, TokenErrorCode,
     TokenResponse,
@@ -216,6 +216,10 @@ struct IssuerState {
     failed_at: Option<SystemTime>,
 }
 
+/// Why an issuer's verifier could not be built: its discovery document, or
+/// the verifier itself.
+type BuildError = Box<dyn std::error::Error + Send + Sync>;
+
 /// Why an assertion is refused, which is logged and never sent.
 struct Refused(String);
 
@@ -292,7 +296,7 @@ impl AssertionValidator {
         }
     }
 
-    async fn build_verifier(&self, core: &Core, issuer: &str) -> Result<JwtVerifier, ConfigError> {
+    async fn build_verifier(&self, core: &Core, issuer: &str) -> Result<JwtVerifier, BuildError> {
         let config = &self.config;
         let jwks_uri = if let Some(uri) = config.jwks_uris.get(issuer) {
             uri.clone()
@@ -323,9 +327,9 @@ impl AssertionValidator {
         if let Some(client) = &config.http_client {
             builder = builder.http_client(client.clone());
         }
-        builder
-            .build()
-            .map_err(|error| ConfigError::new(error.to_string()))
+        // The configuration was checked when the proxy was built, so this
+        // fails only if the verifier gains a rule the check does not know.
+        Ok(builder.build()?)
     }
 
     /// Checks an assertion that `client_id` presents to the server whose
@@ -483,6 +487,15 @@ fn assertion_scopes(claims: &Map<String, Value>) -> Vec<String> {
     }
 }
 
+/// The proxy's validator.  The authorization server offers the grant only
+/// when the proxy has one, so a request without it never gets here.
+fn accepting(validator: Option<&AssertionValidator>) -> Result<&AssertionValidator, ProviderError> {
+    validator.ok_or_else(|| {
+        let description = "The JWT bearer grant is not supported by this authorization server";
+        TokenError::new(TokenErrorCode::UnsupportedGrantType, description).into()
+    })
+}
+
 impl Core {
     /// Issues a short-lived access token for the person an ID-JAG names,
     /// Python `FastMCP`'s `exchange_identity_assertion`.  The token carries
@@ -499,10 +512,8 @@ impl Core {
         client: &ClientInfo,
         params: IdentityAssertionParams,
     ) -> Result<TokenResponse, ProviderError> {
-        let (Some(validator), Some(issuer)) = (&self.assertions, self.jwt()) else {
-            let description = "The JWT bearer grant is not supported by this authorization server";
-            return Err(TokenError::new(TokenErrorCode::UnsupportedGrantType, description).into());
-        };
+        let validator = accepting(self.assertions.as_ref())?;
+        let issuer = routed(self.jwt())?;
         let resource = params.resource.as_deref().unwrap_or(&issuer.audience);
         let checked = validator
             .validate(self, &params.assertion, &client.client_id, resource)
@@ -598,5 +609,19 @@ impl Core {
             .put(REVOKED, jti, record, Ttl::After(left))
             .await
             .map_err(failed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::accepting;
+
+    #[test]
+    fn a_proxy_without_a_validator_does_not_support_the_grant() {
+        let refused = accepting(None).unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "token request refused: unsupported_grant_type"
+        );
     }
 }

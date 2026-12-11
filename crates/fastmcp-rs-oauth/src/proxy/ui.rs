@@ -198,3 +198,51 @@ pub(crate) fn consent_error(status: StatusCode, message: &str) -> Response {
     );
     secure_page(status, page)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::consent_page;
+    use crate::{
+        ClientInfo,
+        cimd::{CimdClient, CimdDocument},
+        proxy::{consent::ConsentPage, records::ProxyTransaction},
+    };
+
+    const CLIENT_ID: &str = "https://app.example.com/client.json";
+
+    fn transaction() -> ProxyTransaction {
+        serde_json::from_value(serde_json::json!({
+            "txn_id": "t",
+            "client_id": CLIENT_ID,
+            "client_redirect_uri": "https://app.example.com/cb",
+            "client_state": "",
+            "code_challenge_method": "S256",
+            "scopes": [],
+            "created_at": 0.0,
+        }))
+        .unwrap()
+    }
+
+    /// A client resolved from its metadata document names the host that
+    /// serves the document, which vouches for it, and its website.
+    #[test]
+    fn a_metadata_document_client_shows_its_verified_domain() {
+        let document = serde_json::json!({
+            "client_id": CLIENT_ID,
+            "client_name": "App",
+            "client_uri": "https://app.example.com",
+            "redirect_uris": ["https://app.example.com/cb"],
+            "token_endpoint_auth_method": "none",
+        });
+        let document = CimdDocument::from_json(document.to_string().as_bytes()).unwrap();
+        let mut client = ClientInfo::new(CLIENT_ID);
+        client.client_uri = Some("https://app.example.com".to_owned());
+        client.cimd = Some(CimdClient::new(document, None));
+
+        let page = consent_page(&ConsentPage::new(), &transaction(), Some(&client), "c");
+
+        assert!(page.contains("Verified domain: <strong>app.example.com</strong>"));
+        assert!(page.contains("<div class=\"detail-value\">https://app.example.com</div>"));
+        assert!(page.contains("Requested Scopes:</div><div class=\"detail-value\">None"));
+    }
+}
