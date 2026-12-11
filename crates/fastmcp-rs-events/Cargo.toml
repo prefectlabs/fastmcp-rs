@@ -46,6 +46,15 @@ axum.workspace = true
 http.workspace = true
 http-body-util.workspace = true
 tracing-subscriber.workspace = true
+redis = { workspace = true, features = ["tokio-comp", "streams"] }
+
+[[test]]
+name = "redis_log"
+required-features = ["redis"]
+
+[[test]]
+name = "interop_redis_python"
+required-features = ["redis"]
 
 [lints]
 workspace = true

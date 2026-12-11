@@ -43,6 +43,8 @@ mod extension;
 mod log;
 mod memory_log;
 mod poll;
+#[cfg(feature = "redis")]
+mod redis_log;
 mod registration;
 mod source;
 mod stream;
@@ -60,6 +62,8 @@ pub use extension::{
 };
 pub use log::{EventLog, LogEntry, LogRead, Record};
 pub use memory_log::{DEFAULT_BUFFER, MemoryLog};
+#[cfg(feature = "redis")]
+pub use redis_log::{DEFAULT_REDIS_MAX_EVENTS, DEFAULT_REDIS_NAME, RedisEventLog};
 pub use source::EventFeed;
 pub use types::{Batch, Event, EventType, Payload, Poll};
 pub use webhooks::Webhooks;
@@ -67,7 +71,5 @@ pub use webhooks::Webhooks;
 // Linked for the webhook sender and the Redis log, which use them.
 use fastmcp_auth as _;
 use hmac as _;
-#[cfg(feature = "redis")]
-use redis as _;
 use reqwest as _;
 use sha2 as _;
