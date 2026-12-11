@@ -77,6 +77,7 @@ pub(crate) fn run<O: Hooked>(
 ) -> Answer<'static, O::Output> {
     let stack = server.read().middleware.clone();
     let rest: Rest<O> = Rest {
+        server: server.clone(),
         stack,
         position: 0,
         operation: PhantomData,
@@ -86,6 +87,8 @@ pub(crate) fn run<O: Hooked>(
 
 /// The rest of the chain from one middleware on.
 pub(crate) struct Rest<O> {
+    /// The server whose middleware this is, which answers the request.
+    server: ServerHandle,
     stack: Stack,
     position: usize,
     operation: PhantomData<fn() -> O>,
@@ -94,6 +97,7 @@ pub(crate) struct Rest<O> {
 impl<O> Clone for Rest<O> {
     fn clone(&self) -> Self {
         Self {
+            server: self.server.clone(),
             stack: self.stack.clone(),
             position: self.position,
             operation: PhantomData,
@@ -105,9 +109,11 @@ impl<O: Hooked> Rest<O> {
     /// Runs the middleware from this one on, and then the answer.
     pub(crate) fn run(&self, params: O::Params, ctx: Context) -> Answer<'static, O::Output> {
         let Some(middleware) = self.stack.get(self.position).cloned() else {
-            return O::from_params(params).answer(ctx).boxed();
+            let server = self.server.clone();
+            return crate::telemetry::route(server, O::from_params(params), ctx).boxed();
         };
         let after = Self {
+            server: self.server.clone(),
             stack: self.stack.clone(),
             position: self.position + 1,
             operation: PhantomData,

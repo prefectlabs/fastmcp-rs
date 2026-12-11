@@ -105,6 +105,17 @@ impl Registry {
         self.resources.iter().any(Resource::completes)
     }
 
+    /// The resource that serves `uri`, as [`find`](Self::find) picks it,
+    /// without building its definition or its parameters: whether it is a
+    /// template, and its URI or URI template.
+    pub(crate) fn serving(&self, uri: &str) -> Option<(bool, &str)> {
+        let fixed = self.resources.iter().filter(|r| r.template.is_none());
+        let templates = self.resources.iter().filter(|r| r.template.is_some());
+        let mut candidates = fixed.chain(templates);
+        let resource = candidates.find(|r| r.params(uri).is_some())?;
+        Some((resource.template.is_some(), &resource.uri))
+    }
+
     pub(crate) fn required_state(&self) -> Vec<StateRequirement> {
         let resources = self.resources.iter();
         resources.flat_map(Resource::required_state).collect()

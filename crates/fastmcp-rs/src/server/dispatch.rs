@@ -28,6 +28,7 @@ use crate::{
     context::Incoming,
     middleware::{Hooked, RequestError},
     protocol::{CustomRequest, CustomResult},
+    telemetry::{self, RequestTrace},
 };
 
 #[cfg(test)]
@@ -97,11 +98,15 @@ impl Handler {
         // Lookups and in-process calls that the chain makes read the caller
         // from this scope; see `auth::checks::caller`.
         let caller = crate::auth::Access::of(&ctx);
+        let mut trace = None;
         let answer = async {
-            let span = super::span::request_span(&ctx);
+            let started = trace.insert(RequestTrace::start(&ctx));
             let chain = crate::middleware::run(ctx.server(), operation, ctx.clone());
-            let chain = crate::auth::with_caller(caller, chain.instrument(span));
-            O::settle(chain.await, ctx.mask_error_details(), ctx.component())
+            let chain = chain.instrument(started.span());
+            let outcome = crate::auth::with_caller(caller, chain).await;
+            let mask = ctx.mask_error_details();
+            let tool = telemetry::tool_failure(outcome.as_ref().err(), mask, ctx.component());
+            (O::settle(outcome, mask, ctx.component()), tool)
         };
         // A handler sees a cancelled request through its context and may
         // finish, but a handler that ignores it would run on after the HTTP
@@ -110,11 +115,14 @@ impl Handler {
         let answer = async {
             tokio::select! {
                 output = AssertUnwindSafe(answer).catch_unwind() => output,
-                () = aborted.cancelled() => Ok(Err(aborted_error())),
+                () = aborted.cancelled() => Ok((Err(aborted_error()), None)),
             }
         };
-        let output = answer.await;
-        let output = output.unwrap_or_else(|_| Err(panicked()))?;
+        let (output, tool) = answer.await.unwrap_or_else(|_| (Err(panicked()), None));
+        if let Some(trace) = trace {
+            trace.finish(output.as_ref().err(), tool);
+        }
+        let output = output?;
         let output = O::page(output, cursor.as_deref(), &ctx.server().read().options)?;
         Ok(output.identify(&self.frozen().server.info().server_info))
     }
@@ -144,7 +152,7 @@ fn aborted_error() -> ProtocolError {
 }
 
 /// The error a request gets when the code answering it panics.
-fn panicked() -> ProtocolError {
+pub(crate) fn panicked() -> ProtocolError {
     ProtocolError::internal("the server panicked while answering the request")
 }
 

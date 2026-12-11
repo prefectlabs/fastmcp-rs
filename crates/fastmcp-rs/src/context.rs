@@ -463,6 +463,16 @@ impl Context {
         headers.as_ref()
     }
 
+    /// The HTTP version of a live request that came over HTTP.
+    #[cfg(feature = "http-server")]
+    pub(crate) fn http_version(&self) -> Option<http::Version> {
+        let parts = match &self.inner.source {
+            Source::Live(request) => request.extensions.get::<http::request::Parts>(),
+            Source::Detached { .. } => None,
+        };
+        parts.map(|parts| parts.version)
+    }
+
     /// The live peer, or the sink of a detached context.
     fn output(&self) -> Output<'_> {
         match &self.inner.source {
