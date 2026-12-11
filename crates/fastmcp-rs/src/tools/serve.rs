@@ -13,6 +13,7 @@ use crate::{
     protocol::{
         self, CallToolRequestParams, CallToolResponse, ListToolsResult, PaginatedRequestParams,
     },
+    transforms::server as transforms,
     server::{
         Options,
         dispatch::Operation,
@@ -46,14 +47,24 @@ impl Operation for ListTools {
     }
 
     async fn answer(self, ctx: Context) -> Result<ListToolsResult, RequestError> {
-        // Checks run user code, so they run on a copy, outside the lock.
-        let registry = ctx.server().read().tools.clone();
-        let access = Access::of(&ctx);
-        let visible = registry.iter().filter(|tool| tool.visible_to(&access));
-        let tools = visible.map(|tool| tool.definition().clone()).collect();
-        let tools = crate::providers::list_tools(&ctx, tools).await;
+        let tools = if transforms::transformed(ctx.server()) {
+            transforms::list_tools(&ctx).await?
+        } else {
+            listed(&ctx).await
+        };
         Ok(ListToolsResult::with_all_items(tools))
     }
+}
+
+/// The tools the caller of `ctx` may see, as the server lists them without
+/// its transforms: its own, then its providers'.
+pub(crate) async fn listed(ctx: &Context) -> Vec<protocol::Tool> {
+    // Checks run user code, so they run on a copy, outside the lock.
+    let registry = ctx.server().read().tools.clone();
+    let access = Access::of(ctx);
+    let visible = registry.iter().filter(|tool| tool.visible_to(&access));
+    let tools = visible.map(|tool| tool.definition().clone()).collect();
+    crate::providers::list_tools(ctx, tools).await
 }
 
 /// A `tools/call` request.
@@ -72,8 +83,14 @@ impl Operation for CallTool {
     /// replaced while the interceptors run, so
     /// [`ServerHandle::call_tool`] checks the one it runs again.
     async fn answer(self, ctx: Context) -> Result<CallToolResponse, RequestError> {
-        let registered = ctx.server().read().tools.get(&self.0.name).cloned();
-        let hidden = registered.is_some_and(|tool| !tool.visible_to(&Access::of(&ctx)));
+        let access = Access::of(&ctx);
+        let hidden = if transforms::transformed(ctx.server()) {
+            let found = transforms::tool(ctx.server(), &ctx, &self.0.name, Some(&access), false);
+            found.await?.is_none()
+        } else {
+            let registered = ctx.server().read().tools.get(&self.0.name).cloned();
+            registered.is_some_and(|tool| !tool.visible_to(&access))
+        };
         if hidden {
             return Err(super::registry::unknown(&self.0.name).into());
         }
@@ -116,22 +133,54 @@ impl ServerHandle {
         let injected = ctx
             .get::<InjectedCall>()
             .filter(|call| call.0.name() == params.name);
-        let tool = match injected {
-            Some(call) => Some(call.0),
-            None => self.read().tools.get(&params.name).cloned(),
-        };
         let caller = crate::auth::current_caller();
         let runnable = |tool: &Tool| caller.as_ref().is_none_or(|a| tool.runnable_by(self, a));
-        let Some(tool) = tool.filter(runnable) else {
-            return crate::providers::call_tool(self, params, ctx).await;
-        };
-        let arguments = params.arguments.unwrap_or_default();
-        let request = Incoming::method(Cow::Borrowed("tools/call"))
-            .on(&params.name, Some(&arguments))
-            .answering(params.input_responses, params.request_state);
-        let ctx = ctx.for_call(request);
-        drive(&ctx, |ctx| tool.call(&ctx, arguments.clone())).await
+        if let Some(call) = injected {
+            return match Some(call.0).filter(runnable) {
+                Some(tool) => run(tool, params, ctx).await,
+                None => crate::providers::call_tool(self, params, ctx).await,
+            };
+        }
+        if !transforms::transformed(self) {
+            return call_below(self, params, ctx).await;
+        }
+        let served = transforms::tool(self, &ctx, &params.name, caller.as_ref(), true).await?;
+        match served {
+            Some(tool) => tool.call(params, ctx).await,
+            None => Err(super::registry::unknown(&params.name).into()),
+        }
     }
+}
+
+/// Calls the tool `params` names as a server with no transforms does: its
+/// own tool when the caller may run it, else its first provider's.
+pub(crate) async fn call_below(
+    server: &ServerHandle,
+    params: CallToolRequestParams,
+    ctx: Context,
+) -> Result<CallToolResponse, RequestError> {
+    let tool = server.read().tools.get(&params.name).cloned();
+    let caller = crate::auth::current_caller();
+    let runnable = |tool: &Tool| caller.as_ref().is_none_or(|a| tool.runnable_by(server, a));
+    match tool.filter(runnable) {
+        Some(tool) => run(tool, params, ctx).await,
+        None => crate::providers::call_tool(server, params, ctx).await,
+    }
+}
+
+/// Runs `tool`'s handler with `params`'s arguments, ending the round with
+/// an input-required result when the handler asks for input.
+pub(crate) async fn run(
+    tool: Tool,
+    params: CallToolRequestParams,
+    ctx: Context,
+) -> Result<CallToolResponse, RequestError> {
+    let arguments = params.arguments.unwrap_or_default();
+    let request = Incoming::method(Cow::Borrowed("tools/call"))
+        .on(&params.name, Some(&arguments))
+        .answering(params.input_responses, params.request_state);
+    let ctx = ctx.for_call(request);
+    drive(&ctx, |ctx| tool.call(&ctx, arguments.clone())).await
 }
 
 /// The definition of the tool named `name`, when the caller of `access`
@@ -149,6 +198,11 @@ pub(crate) fn runnable(
 /// [`visible`], else the definition of the tool named `name` that the
 /// first of the server's providers whose lookup finds one serves.
 pub(crate) async fn served(ctx: &Context, access: &Access, name: &str) -> Option<protocol::Tool> {
+    if transforms::transformed(ctx.server()) {
+        // A transform that fails decides nothing, so the tool is not found.
+        let found = transforms::tool(ctx.server(), ctx, name, Some(access), false).await;
+        return found.ok().flatten().map(|tool| tool.definition().clone());
+    }
     match visible(ctx.server(), access, name) {
         Some(tool) => Some(tool),
         None => crate::providers::found_tool(ctx.server(), name, ctx).await,

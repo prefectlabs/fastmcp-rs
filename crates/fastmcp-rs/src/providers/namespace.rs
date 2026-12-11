@@ -63,13 +63,13 @@ impl Namespace {
 
     /// The name a namespaced `name` had, or `None` when it is not in the
     /// namespace.
-    fn inner_name<'a>(&self, name: &'a str) -> Option<&'a str> {
+    pub(crate) fn inner_name<'a>(&self, name: &'a str) -> Option<&'a str> {
         name.strip_prefix(&self.0)?.strip_prefix('_')
     }
 
     /// The URI a namespaced `uri` had, or `None` when it is not in the
     /// namespace.  A URI without `://` was not changed, so it is its own.
-    fn inner_uri(&self, uri: &str) -> Option<String> {
+    pub(crate) fn inner_uri(&self, uri: &str) -> Option<String> {
         if self.uri(uri) == uri {
             return Some(uri.to_owned());
         }
@@ -80,7 +80,7 @@ impl Namespace {
 
     /// Rewrites the URI of each resource link in `content` into the
     /// namespace.
-    fn links_in(&self, content: &mut [ContentBlock]) {
+    pub(crate) fn links_in(&self, content: &mut [ContentBlock]) {
         for block in content {
             if let ContentBlock::ResourceLink(link) = block {
                 link.uri = self.uri(&link.uri);
@@ -290,7 +290,7 @@ impl Provider for Namespaced {
 
 /// Gives contents read at `inner` the URI the client read, `outer`.
 /// Contents at any other URI keep theirs.
-fn rename_contents(contents: &mut ResourceContents, inner: &str, outer: &str) {
+pub(crate) fn rename_contents(contents: &mut ResourceContents, inner: &str, outer: &str) {
     if let ResourceContents::TextResourceContents { uri, .. }
     | ResourceContents::BlobResourceContents { uri, .. } = contents
         && uri == inner

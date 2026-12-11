@@ -116,6 +116,7 @@ pub mod skills;
 pub mod store;
 mod subscriptions;
 pub mod tools;
+pub mod transforms;
 pub mod transport;
 
 #[cfg(doctest)]

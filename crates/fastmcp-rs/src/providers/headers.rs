@@ -49,6 +49,13 @@ pub(crate) async fn called_tool(
     };
     let ctx = Context::detached(server, snapshot, (), CancellationToken::new()).ok()?;
     let ctx = ctx.for_call(Incoming::method("tools/call").on(&name, None));
+    if crate::transforms::server::transformed(server) {
+        // The transforms decide which tool the name reaches and how it
+        // binds headers; one that fails leaves the call unchecked here and
+        // refused when it runs.
+        let found = crate::transforms::server::tool(server, &ctx, &name, Some(&access), true);
+        return found.await.ok().flatten().map(|tool| tool.definition().clone());
+    }
     let provided = own
         .is_none()
         .then(|| dispatch::found_tool(server, &name, &ctx));
