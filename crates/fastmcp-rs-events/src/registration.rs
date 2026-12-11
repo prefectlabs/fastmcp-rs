@@ -254,7 +254,7 @@ impl Registration {
     ) -> Result<RawBatch, BoxError> {
         let arguments = self.arguments(&request.arguments)?;
         if let Some(reader) = self.reader() {
-            return self.from_reader(ctx, &reader, request, arguments).await;
+            return self.read_upstream(ctx, &reader, request, arguments).await;
         }
         let Some(mut cursor) = request.cursor else {
             let head = self.log.head(&self.name).await?;
@@ -305,7 +305,7 @@ impl Registration {
         }
     }
 
-    async fn from_reader(
+    async fn read_upstream(
         &self,
         ctx: &Context,
         reader: &Reader,

@@ -3,7 +3,9 @@
 use std::time::Duration;
 
 use fastmcp::{Context, FastMCP};
-use fastmcp_events::{Batch, BoxError, Event, EventError, EventsExtension, MemoryLog, Poll};
+use fastmcp_events::{
+    Batch, BoxError, Event, EventError, EventLog, EventsExtension, LogRead, MemoryLog, Poll, Record,
+};
 use http::StatusCode;
 use rstest::rstest;
 use serde_json::{Value, json};
@@ -152,25 +154,38 @@ async fn an_event_keeps_its_meta_but_the_subscription_id_wins() {
     f.harness.stop().await;
 }
 
+#[rstest]
+#[case::events_after_it(&["api", "api", "api"], Some("c2"))]
+#[case::nothing_after_it(&["web", "web", "web"], None)]
 #[tokio::test(start_paused = true)]
-async fn a_gap_mid_stream_is_reported_before_the_events_after_it() {
+async fn a_gap_mid_stream_is_reported_before_the_events_after_it(
+    #[case] repos: &[&str],
+    #[case] next_id: Option<&str>,
+) {
     let events = EventsExtension::builder().log(MemoryLog::new(2)).build();
     let f = fixture(events).await;
     let mut stream = open(&f, Some(&f.start)).await;
     let active = stream.frame().await;
 
-    emit_all(&f.commits, &["api", "api", "api"]).await;
+    emit_all(&f.commits, repos).await;
     let gap = stream.frame().await;
+    f.commits
+        .emit_event(Event::new(commit("api", 9)).id("c9"))
+        .await
+        .unwrap();
     let next = stream.frame().await;
 
+    // A gap with events to come keeps the position before them; one with
+    // none moves to the head.
+    let head_then = next_id.is_none();
     assert_eq!(
         (
             &gap.0[..],
             &gap.1["truncated"],
-            &gap.1["cursor"],
+            gap.1["cursor"] == active.1["cursor"],
             event_id(&next.1)
         ),
-        ("active", &json!(true), &active.1["cursor"], "c2")
+        ("active", &json!(true), !head_then, next_id.unwrap_or("c9"))
     );
     f.harness.stop().await;
 }
@@ -391,5 +406,84 @@ async fn zero_turns_the_stream_caps_off() {
         (first.frame().await.0, second.frame().await.0),
         ("active".to_owned(), "active".to_owned())
     );
+    f.harness.stop().await;
+}
+
+/// A memory log whose waits fail, as a log whose connection dropped does.
+struct WaitFails(MemoryLog);
+
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "the failed wait answers at once"
+)]
+impl EventLog for WaitFails {
+    async fn head(&self, name: &str) -> Result<String, BoxError> {
+        self.0.head(name).await
+    }
+
+    async fn append(&self, name: &str, record: Record) -> Result<(), BoxError> {
+        self.0.append(name, record).await
+    }
+
+    async fn read(&self, name: &str, cursor: &str, count: usize) -> Result<LogRead, BoxError> {
+        self.0.read(name, cursor, count).await
+    }
+
+    async fn wait(&self, _: &str, _: Option<&str>, _: Duration) -> Result<bool, BoxError> {
+        Err("redis at 10.1.2.3:6379: connection reset".into())
+    }
+
+    async fn source_position(&self, source: &str) -> Result<Option<String>, BoxError> {
+        self.0.source_position(source).await
+    }
+
+    async fn save_source_position(&self, source: &str, position: &str) -> Result<(), BoxError> {
+        self.0.save_source_position(source, position).await
+    }
+
+    async fn hold_source(
+        &self,
+        source: &str,
+        holder: &str,
+        ttl: Duration,
+    ) -> Result<bool, BoxError> {
+        self.0.hold_source(source, holder, ttl).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_wait_ends_the_stream_with_a_masked_error() {
+    let f = fixture(
+        EventsExtension::builder()
+            .log(WaitFails(MemoryLog::default()))
+            .build(),
+    )
+    .await;
+    let mut stream = open(&f, None).await;
+    stream.frame().await;
+
+    let answer = stream.next().await.unwrap();
+
+    assert_eq!(
+        answer["error"],
+        json!({"code": -32603, "message": "Internal server error"})
+    );
+    f.harness.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_that_stops_reading_loses_its_stream_and_its_place() {
+    let f = fixture(EventsExtension::builder().stream_limits(0, 1).build()).await;
+    let stalled = open(&f, Some(&f.start)).await;
+    let commits: Vec<&str> = std::iter::repeat_n("api", 400).collect();
+    emit_all(&f.commits, &commits).await;
+
+    // The stalled stream's frames fill the response, its next push waits
+    // past the push timeout, and the stream ends, giving its place back.
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    let mut next = open(&f, None).await;
+
+    assert_eq!(next.frame().await.0, "active");
+    drop(stalled);
     f.harness.stop().await;
 }

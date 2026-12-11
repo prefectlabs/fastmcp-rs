@@ -2,10 +2,13 @@
 //! each request, an event occurrence, timestamps, and the checks of the
 //! `Mcp-Name` and `Mcp-Param-*` headers.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    fmt::Write as _,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use base64::{Engine as _, prelude::BASE64_STANDARD};
-use fastmcp::{Context, protocol::JsonObject};
+use fastmcp::{Context, http::HeaderMap, protocol::JsonObject};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -76,8 +79,15 @@ pub(crate) fn at_least(
 
 /// A random event ID, as Python's `uuid4().hex`.
 pub(crate) fn new_event_id() -> String {
-    let bytes: [u8; 16] = rand::random();
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    hex(&rand::random::<[u8; 16]>())
+}
+
+/// `bytes` as lowercase hex digits.
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::new(), |mut text, byte| {
+        let _ = write!(text, "{byte:02x}");
+        text
+    })
 }
 
 /// `at` in RFC 3339, in UTC.  A time `time` cannot hold, beyond the year
@@ -149,7 +159,7 @@ pub(crate) fn check_headers(
         return Err(mismatch("Mcp-Name header does not match the event name"));
     }
     let arguments = Value::Object(arguments.clone());
-    for (path, header) in input.map(annotations).unwrap_or_default() {
+    for (path, header) in input.map_or_else(Vec::new, annotations) {
         let full = format!("Mcp-Param-{header}");
         let sent = single(headers, &format!("{PARAM_HEADER_PREFIX}{header}")).map_err(mismatch)?;
         let argument = path
@@ -182,7 +192,7 @@ pub(crate) fn check_headers(
 }
 
 /// The one value of the header `name`, if it has one.
-fn single(headers: &fastmcp::http::HeaderMap, name: &str) -> Result<Option<String>, String> {
+fn single(headers: &HeaderMap, name: &str) -> Result<Option<String>, String> {
     let mut values = headers.get_all(name).iter();
     let Some(value) = values.next() else {
         return Ok(None);

@@ -130,9 +130,9 @@ conformance-authorization:
 # Run the interop tests against Python FastMCP: skills in both directions,
 # the manifest against `fastmcp inspect`,
 # the client against a Python server that requires a token, the stores'
-# golden files, file trees and Redis entries, the events crate's Redis log
-# in both directions, and Python's verdicts on the
-# golden auth vectors.  Needs uv and network access: uv installs the FastMCP
+# golden files, file trees and Redis entries, Python's events client against
+# a Rust events server, the events crate's Redis log in both directions, and
+# Python's verdicts on the golden auth vectors.  Needs uv and network access: uv installs the FastMCP
 # version pinned in each script under interop/.  The Redis tests need a Redis
 # server, as `just test` does.
 interop:
@@ -142,6 +142,8 @@ interop:
         --all-features --locked -- --ignored
     bash scripts/with-redis.sh cargo test --package fastmcp-rs-store-encrypted \
         --package fastmcp-rs-store-redis --test interop_python --all-features --locked \
+        -- --ignored
+    cargo test --package fastmcp-rs-events --test interop_python --all-features --locked \
         -- --ignored
     bash scripts/with-redis.sh cargo test --package fastmcp-rs-events \
         --test interop_redis_python --all-features --locked -- --ignored

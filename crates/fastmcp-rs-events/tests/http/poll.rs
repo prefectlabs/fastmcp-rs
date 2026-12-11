@@ -90,7 +90,7 @@ fn ids(result: &Value) -> Vec<String> {
 #[tokio::test]
 async fn list_describes_every_type_sorted_by_name() {
     let events = EventsExtension::new();
-    events
+    let _zeta = events
         .event::<Commit>("zeta")
         .unwrap()
         .description("Last.")
@@ -353,6 +353,38 @@ async fn a_param_header_for_an_absent_argument_is_a_mismatch() {
 
     assert_eq!(status, StatusCode::BAD_REQUEST);
     harness.stop().await;
+}
+
+#[tokio::test]
+async fn an_absent_argument_needs_no_param_header() {
+    let events = EventsExtension::new();
+    events
+        .filtered_event("maybe", |_: &Context, c: Commit, _: &Maybe| Ok(Some(c)))
+        .unwrap();
+    let harness = Harness::new(FastMCP::new("events").extension(events)).await;
+
+    let (status, _) = harness.call("events/poll", json!({"name": "maybe"})).await;
+
+    assert_eq!(status, StatusCode::OK);
+    harness.stop().await;
+}
+
+#[rstest]
+#[case::doubled(&[b"api".as_slice(), b"api"])]
+#[case::not_ascii(&["\u{e9}".as_bytes()])]
+#[tokio::test]
+async fn a_param_header_that_cannot_be_read_is_a_mismatch(#[case] values: &[&[u8]]) {
+    let f = fixture(EventsExtension::new()).await;
+    let call = values
+        .iter()
+        .fold(repo_call(poll(&f.start, "api"), None), |call, value| {
+            call.also("mcp-param-repo", value)
+        });
+
+    let (status, _) = f.harness.call_with(call).await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    f.harness.stop().await;
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]

@@ -5,7 +5,7 @@
 //! list them with `events/list`, read them with `events/poll`, hold an
 //! `events/stream` request open to have each event pushed as it happens,
 //! or subscribe with a callback URL through `events/subscribe` to have
-//! them POSTed.  An event type's events come from a reader that reads an
+//! them sent as HTTP POST requests.  An event type's events come from a reader that reads an
 //! upstream's history from a cursor, or from an [`EventLog`] that
 //! [`EventType::emit`] and sources append to.
 //!

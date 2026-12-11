@@ -17,7 +17,7 @@ use crate::{
 impl EventsExtension {
     /// Answers `events/list` with every event type, sorted by name, in one
     /// page.
-    pub(crate) fn list(&self, _: Context, _: ListParams) -> Result<Value, ProtocolError> {
+    pub(crate) fn list(&self, _: Context, _: ListParams) -> Value {
         let push = self.shared().push;
         let webhook = self.shared().webhooks.is_some();
         let events: Vec<Value> = self
@@ -25,7 +25,7 @@ impl EventsExtension {
             .iter()
             .map(|r| r.descriptor(push, webhook))
             .collect();
-        Ok(json!({ "events": events, "resultType": "complete" }))
+        json!({ "events": events, "resultType": "complete" })
     }
 
     /// The event type a poll, stream, or webhook request names, after

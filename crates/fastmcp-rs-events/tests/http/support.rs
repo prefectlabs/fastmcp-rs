@@ -17,6 +17,8 @@ pub(crate) struct Harness {
 
 impl Harness {
     pub(crate) async fn new(mcp: FastMCP) -> Self {
+        // Logged fields are only evaluated when a subscriber listens.
+        drop(tracing_subscriber::fmt().with_test_writer().try_init());
         let running = mcp.start().await.unwrap();
         let service = mcp.http_service().unwrap();
         Self { service, running }
@@ -70,7 +72,7 @@ pub(crate) struct Call {
     pub(crate) method: String,
     pub(crate) params: Value,
     pub(crate) id: Value,
-    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) headers: Vec<(String, http::HeaderValue)>,
     pub(crate) token: Option<AccessToken>,
 }
 
@@ -79,11 +81,11 @@ impl Call {
         let mut params = params;
         params["_meta"] = meta();
         let mut headers = vec![
-            ("mcp-protocol-version".to_owned(), "2026-07-28".to_owned()),
-            ("mcp-method".to_owned(), method.to_owned()),
+            ("mcp-protocol-version".to_owned(), value("2026-07-28")),
+            ("mcp-method".to_owned(), value(method)),
         ];
         if let Some(name) = params.get("name").and_then(Value::as_str) {
-            headers.push(("mcp-name".to_owned(), encode(name)));
+            headers.push(("mcp-name".to_owned(), value(&encode(name))));
         }
         Self {
             method: method.to_owned(),
@@ -98,9 +100,16 @@ impl Call {
     /// `value` is `None`.
     pub(crate) fn header(mut self, name: &str, value: Option<&str>) -> Self {
         self.headers.retain(|(n, _)| n != name);
-        if let Some(value) = value {
-            self.headers.push((name.to_owned(), value.to_owned()));
+        if let Some(text) = value {
+            self.headers.push((name.to_owned(), self::value(text)));
         }
+        self
+    }
+
+    /// The call with one more `name` header, of any bytes a header may hold.
+    pub(crate) fn also(mut self, name: &str, bytes: &[u8]) -> Self {
+        let value = http::HeaderValue::from_bytes(bytes).unwrap();
+        self.headers.push((name.to_owned(), value));
         self
     }
 
@@ -126,6 +135,10 @@ impl Call {
         }
         request
     }
+}
+
+fn value(text: &str) -> http::HeaderValue {
+    http::HeaderValue::from_str(text).unwrap()
 }
 
 /// A header value as a client encodes it: base64-wrapped when it is not

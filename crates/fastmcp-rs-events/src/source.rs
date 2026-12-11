@@ -161,7 +161,7 @@ async fn run_once(log: &SharedLog, source: &Source, holder: &str, mut expires: I
         match (source.run)(feed).await {
             Ok(()) => tracing::info!(source = %name, "an event source returned; restarting it"),
             Err(error) => {
-                tracing::error!(source = %name, %error, "an event source failed; restarting it")
+                tracing::error!(source = %name, %error, "an event source failed; restarting it");
             }
         }
     };

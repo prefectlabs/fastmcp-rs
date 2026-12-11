@@ -90,10 +90,7 @@ impl Push<'_> {
 }
 
 fn object(value: Value) -> JsonObject {
-    match value {
-        Value::Object(object) => object,
-        _ => JsonObject::new(),
-    }
+    serde_json::from_value(value).unwrap_or_default()
 }
 
 fn unsupported(message: &str) -> EventError {
@@ -121,9 +118,10 @@ impl EventsExtension {
         if !self.shared().push {
             return Err(unsupported("Push delivery is not offered by this server").into());
         }
-        let Some(peer) = ctx.peer() else {
-            return Err(unsupported("This server's transport cannot carry a stream").into());
-        };
+        // Every request a method serves is live, so it has a peer.
+        let peer = ctx
+            .peer()
+            .ok_or(unsupported("This server's transport cannot carry a stream"))?;
         let max_age = at_least("maxAgeMs", params.max_age_ms, 0)?.map(Duration::from_millis);
         let heartbeat = at_least("heartbeatMs", params.heartbeat_ms, 1)?
             .unwrap_or(DEFAULT_HEARTBEAT_MS)

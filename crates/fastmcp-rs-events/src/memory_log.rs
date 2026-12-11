@@ -81,8 +81,7 @@ impl Buffer {
 
 /// A random 12-hex-digit epoch, so cursors of another process never match.
 fn epoch() -> String {
-    let bytes: [u8; 6] = rand::random();
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    crate::wire::hex(&rand::random::<[u8; 6]>())
 }
 
 impl MemoryLog {
@@ -116,6 +115,10 @@ impl Default for MemoryLog {
     }
 }
 
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "the memory log answers at once; the trait is async for logs on a network"
+)]
 impl EventLog for MemoryLog {
     async fn head(&self, name: &str) -> Result<String, BoxError> {
         Ok(self.with_buffer(name, |b| b.cursor(b.next)))

@@ -513,11 +513,7 @@ fn known_properties(schema: &JsonObject) -> Option<Vec<String>> {
         return None;
     }
     let properties = schema.get("properties").and_then(Value::as_object);
-    Some(
-        properties
-            .map(|p| p.keys().cloned().collect())
-            .unwrap_or_default(),
-    )
+    Some(properties.map_or_else(Vec::new, |p| p.keys().cloned().collect()))
 }
 
 fn is_object(schema: &JsonObject) -> bool {
@@ -535,7 +531,7 @@ impl ServerExtension for EventsExtension {
                 let events = self.clone();
                 move |ctx, params| {
                     let events = events.clone();
-                    async move { events.list(ctx, params) }
+                    async move { Ok::<_, fastmcp::ProtocolError>(events.list(ctx, params)) }
                 }
             }),
             Method::new("events/poll", {
@@ -559,6 +555,10 @@ impl ServerExtension for EventsExtension {
         methods
     }
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "the extension seam is async for extensions that set up I/O"
+    )]
     async fn start(&self, server: ServerHandle) -> Result<(), StartError> {
         *lock(&self.shared.server) = Some(server);
         let cancel = CancellationToken::new();

@@ -26,8 +26,8 @@ fn at_least_refuses_values_below_its_minimum(
 
 #[rstest]
 #[case::epoch(UNIX_EPOCH, "1970-01-01T00:00:00Z")]
-#[case::fraction(UNIX_EPOCH + Duration::from_micros(1_500_000), "1970-01-01T00:00:01.5Z")]
-#[case::before_epoch(UNIX_EPOCH - Duration::from_secs(86_400), "1969-12-31T00:00:00Z")]
+#[case::fraction(UNIX_EPOCH + Duration::from_millis(1_500), "1970-01-01T00:00:01.5Z")]
+#[case::before_epoch(UNIX_EPOCH - Duration::from_secs(1), "1969-12-31T23:59:59Z")]
 #[case::past_9999(UNIX_EPOCH + Duration::from_secs(400_000_000_000), "9999-12-31T00:00:00Z")]
 fn times_are_rfc_3339_in_utc(#[case] at: SystemTime, #[case] expected: &str) {
     assert_eq!(format_time(at), expected);
