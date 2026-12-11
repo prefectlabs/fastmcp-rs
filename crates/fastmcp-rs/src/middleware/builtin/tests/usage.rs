@@ -171,6 +171,19 @@ async fn a_cancelled_request_is_reported_as_cancelled() {
 }
 
 #[tokio::test]
+async fn unwinding_a_middleware_skips_the_usage_recorder() {
+    let (middleware, usages) = recording(UserId::Omit);
+    let ctx = authenticated(&FastMCP::new("s"), CancellationToken::new(), None);
+    let next = Next::new(|_, _| async { panic!("middleware panicked") }.boxed());
+    let call = middleware.on_call_tool(CallToolRequestParams::new("echo"), ctx, next);
+
+    let outcome = std::panic::AssertUnwindSafe(call).catch_unwind().await;
+
+    assert!(outcome.is_err());
+    assert!(usages.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn an_answer_from_inside_the_chain_is_reported_like_any_other() {
     let (middleware, usages) = recording(UserId::Omit);
     let answered = CallToolResult::error(vec![ContentBlock::text("x")]);
