@@ -720,6 +720,23 @@ mod tests {
     }
 
     #[test]
+    fn put_if_absent_preserves_an_unreadable_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Dir::open_ambient_dir(tmp.path(), ambient_authority()).unwrap();
+        root.create_dir("jtis").unwrap();
+        root.write("jtis/k.json", "invalid").unwrap();
+        let now = SystemTime::now();
+        let entry = Entry::new(Map::new(), Ttl::Never, now).unwrap();
+
+        let result =
+            super::put_if_absent(&root, "jtis", "k.json", entry.to_document().as_bytes(), now)
+                .unwrap();
+
+        assert!(matches!(result, super::PutIfAbsent::Unreadable(_)));
+        assert_eq!(root.read_to_string("jtis/k.json").unwrap(), "invalid");
+    }
+
+    #[test]
     fn a_file_another_call_removed_is_replaceable_with_nothing_to_replace() {
         let (_tmp, dir, now) = expired_collection();
         dir.remove_file("k.json").unwrap();
