@@ -824,6 +824,13 @@ fn failed(error: impl std::error::Error + Send + Sync + 'static) -> crate::Provi
     crate::ProviderError::failed(error)
 }
 
+/// [`failed`] for the record of an authorization `code`.  The code is the
+/// record's key, as it is in Python's store, and a store's error may name
+/// the key, which must not reach the log.
+fn code_failed(code: &str) -> impl FnOnce(fastmcp::store::StoreError) -> crate::ProviderError {
+    move |error| crate::ProviderError::failed(error.to_string().replace(code, "<code>"))
+}
+
 /// An authorization server for MCP clients in front of an upstream
 /// identity provider that does not support dynamic client registration,
 /// such as GitHub or Google.  It is Python `FastMCP`'s `OAuthProxy`, and a

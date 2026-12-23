@@ -2,7 +2,7 @@
 //! `AuthorizationHandler`, with the RFC 9207 `iss` and the unknown-client
 //! answers of Python `FastMCP`'s enhanced handler when they are enabled.
 
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use axum::{
     body::Body,
@@ -20,6 +20,9 @@ use crate::{
     AuthorizationParams, AuthorizeError, AuthorizeErrorCode, ClientInfo, ProviderError,
     provider::OAuthProvider, redirect, server::Shared,
 };
+
+/// The endpoint's path, which its log lines name.
+const ROUTE: &str = "/authorize";
 
 /// The route of the authorization endpoint.
 pub(crate) fn authorize<P: OAuthProvider>(shared: Arc<Shared<P>>) -> MethodRouter {
@@ -107,6 +110,17 @@ async fn handle<P: OAuthProvider>(shared: &Shared<P>, request: Request<Body>) ->
     }
 }
 
+/// The longest `code_challenge`, in bytes, which is stored with the code.  An
+/// S256 challenge is 43 bytes, and RFC 7636 ends a verifier at 128.
+const MAX_CODE_CHALLENGE: usize = 128;
+
+fn distinct(scopes: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut scopes = scopes;
+    scopes.retain(|scope| seen.insert(scope.clone()));
+    scopes
+}
+
 fn text_header(headers: &HeaderMap, name: header::HeaderName) -> String {
     let value = headers.get(name).map_or(&[][..], HeaderValue::as_bytes);
     String::from_utf8_lossy(value).into_owned()
@@ -134,7 +148,7 @@ fn redirect_to(location: &str) -> Response {
             ],
         )
             .into_response(),
-        Err(error) => internal_error(&error),
+        Err(error) => internal_error(ROUTE, &error),
     }
 }
 
@@ -216,7 +230,7 @@ impl<'a, P: OAuthProvider> Attempt<'a, P> {
                     .error(AuthorizeErrorCode::InvalidRequest, Some(description), false)
                     .await;
             }
-            Err(failure) => return Outcome::Other(internal_error(&failure)),
+            Err(failure) => return Outcome::Other(super::failed(ROUTE, &failure)),
         };
         self.redirect_checked = true;
         let redirect_uri = match client.validate_redirect_uri(request.redirect_uri.as_deref()) {
@@ -228,7 +242,8 @@ impl<'a, P: OAuthProvider> Attempt<'a, P> {
             }
         };
         let scopes = match client.validate_scope(request.scope.as_deref()) {
-            Ok(scopes) => scopes,
+            // A scope named again and again is stored once.
+            Ok(scopes) => scopes.map(distinct),
             Err(message) => {
                 return self
                     .error(AuthorizeErrorCode::InvalidScope, Some(message), true)
@@ -264,7 +279,7 @@ impl<'a, P: OAuthProvider> Attempt<'a, P> {
                 ..
             })) => self.error(error, error_description, true).await,
             Err(failure) => {
-                tracing::error!(error = %failure, "the OAuth provider failed to authorize");
+                tracing::error!(route = ROUTE, error = %failure, "the OAuth provider failed to authorize");
                 let description = Some("An unexpected error occurred".to_owned());
                 self.error(AuthorizeErrorCode::ServerError, description, true)
                     .await
@@ -292,6 +307,13 @@ impl<'a, P: OAuthProvider> Attempt<'a, P> {
             }
         };
         let code_challenge = errors.required(form, "code_challenge");
+        if code_challenge
+            .as_ref()
+            .is_some_and(|challenge| challenge.len() > MAX_CODE_CHALLENGE)
+        {
+            let message = format!("String should have at most {MAX_CODE_CHALLENGE} characters");
+            errors.add("code_challenge", &message);
+        }
         errors.literal(form, "code_challenge_method", &["S256"]);
         let state = errors.optional(form, "state");
         let scope = errors.optional(form, "scope");
@@ -346,7 +368,8 @@ impl<'a, P: OAuthProvider> Attempt<'a, P> {
         let client_id = form.text("client_id").filter(|id| !id.is_empty());
         if let (None, true, Some(client_id)) = (&self.client, load_client, client_id) {
             let loaded = self.shared.client(client_id).await;
-            self.client = loaded.map_err(|failure| Outcome::Other(internal_error(&failure)))?;
+            self.client =
+                loaded.map_err(|failure| Outcome::Other(super::failed(ROUTE, &failure)))?;
         }
         if let (None, Some(client), false) =
             (&self.redirect_uri, &self.client, self.redirect_checked)

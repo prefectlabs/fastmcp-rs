@@ -231,6 +231,16 @@ pub(super) struct Callback<'a> {
 }
 
 impl Callback<'_> {
+    /// The answer to a failure in the callback, which is logged and not
+    /// shown.
+    fn failure(&self, error: &dyn std::fmt::Display) -> Response {
+        tracing::error!(route = self.core.redirect_path, %error, "Error in IdP callback handler");
+        error_page(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Internal server error during OAuth callback processing. Please try again.",
+        )
+    }
+
     /// Exchanges the provider's code for its tokens, keeps them under a code
     /// of the proxy's bound to the client's PKCE challenge, and sends the
     /// user back to the client with that code and the client's state.
@@ -248,7 +258,7 @@ impl Callback<'_> {
         let transaction = match txn_id {
             Some(txn_id) => match self.core.records.transactions.get(txn_id).await {
                 Ok(transaction) => transaction,
-                Err(error) => return failure(&error),
+                Err(error) => return self.failure(&error),
             },
             None => None,
         };
@@ -290,7 +300,7 @@ impl Callback<'_> {
         let idp_tokens = match self.core.exchange_upstream_code(&transaction, code).await {
             Ok(tokens) => tokens,
             Err(error) => {
-                tracing::error!(%error, "IdP token exchange failed");
+                tracing::error!(route = self.core.redirect_path, %error, "IdP token exchange failed");
                 return error_page(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "Token exchange with identity provider failed.",
@@ -309,7 +319,7 @@ impl Callback<'_> {
                     .issuer_redirect(&transaction.client_redirect_uri, &params);
                 with_cookies(redirect(&location), binding.into_iter().collect())
             }
-            Err(error) => failure(&error),
+            Err(error) => self.failure(&error),
         }
     }
 
@@ -364,7 +374,8 @@ impl Callback<'_> {
     async fn client_may_redirect(&self, transaction: &ProxyTransaction) -> Result<(), Response> {
         let client = match self.server.client(&transaction.client_id).await {
             Ok(client) => client,
-            Err(error) => return Err(failure(&error)),
+            Err(ProviderError::Unavailable) => return Err(crate::handlers::unavailable()),
+            Err(error) => return Err(self.failure(&error)),
         };
         let allowed = client.is_some_and(|client| {
             client
@@ -397,7 +408,7 @@ impl Callback<'_> {
         {
             Ok(true) => {}
             Ok(false) => return error_page(StatusCode::BAD_REQUEST, EXPIRED_TRANSACTION),
-            Err(error) => return failure(&error),
+            Err(error) => return self.failure(&error),
         }
         if let Err(response) = self.client_may_redirect(transaction).await {
             return response;
@@ -437,15 +448,6 @@ impl Query {
         let value = self.0.iter().rev().find(|(n, _)| n == name);
         value.map(|(_, v)| v.as_str()).filter(|v| !v.is_empty())
     }
-}
-
-/// The answer to a failure in the callback, which is logged and not shown.
-fn failure(error: &dyn std::fmt::Display) -> Response {
-    tracing::error!(%error, "Error in IdP callback handler");
-    error_page(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "Internal server error during OAuth callback processing. Please try again.",
-    )
 }
 
 /// A 302 to `location`.

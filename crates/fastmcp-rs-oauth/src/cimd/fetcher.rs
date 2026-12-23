@@ -1,6 +1,7 @@
 //! Fetching and caching documents: Python `FastMCP`'s `CIMDFetcher.fetch`.
 
 use std::{
+    borrow::Cow,
     collections::HashMap,
     fmt,
     future::Future,
@@ -16,10 +17,10 @@ use tokio::sync::watch;
 use url::{Host, Url};
 
 use super::{
-    CimdDocument,
+    CimdDocument, FAILURE_TTL,
     cache::{Cache, CachePolicy, Entry, Slot, has_freshness_headers},
     clock::Clock,
-    limits::{FetchSlot, FetchSlots, Limits, registrable_domain},
+    limits::{FetchSlot, FetchSlots, Limits, Warnings, registrable_domain},
 };
 
 /// A response the transport accepted.
@@ -72,13 +73,45 @@ impl Transport for ssrf::Fetcher {
 /// failed, or the document was invalid.  The message may quote the
 /// document or the remote server, so it is only logged.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("{0}")]
-pub(super) struct FetchError(String);
+#[error("{text}")]
+pub(super) struct FetchError {
+    text: String,
+    /// Whether the document could not be asked for, so that it may be there
+    /// next time: its host was not reached, or there was no room to try.
+    temporary: bool,
+}
 
 impl FetchError {
     pub(super) fn new(message: impl Into<String>) -> Self {
-        Self(message.into())
+        Self {
+            text: shortened(&message.into()).into_owned(),
+            temporary: false,
+        }
     }
+
+    pub(super) fn temporary(message: impl Into<String>) -> Self {
+        Self {
+            temporary: true,
+            ..Self::new(message)
+        }
+    }
+
+    pub(super) fn is_temporary(&self) -> bool {
+        self.temporary
+    }
+}
+
+/// The most of a message, or of a client ID in a log, that is kept, in
+/// bytes: a stranger can write most of either.
+const MAX_TEXT: usize = 256;
+
+/// `text`, cut to [`MAX_TEXT`] bytes.
+pub(super) fn shortened(text: &str) -> Cow<'_, str> {
+    if text.len() <= MAX_TEXT {
+        return Cow::Borrowed(text);
+    }
+    let kept = &text[..text.floor_char_boundary(MAX_TEXT)];
+    Cow::Owned(format!("{kept}..."))
 }
 
 type Outcome = Result<Arc<CimdDocument>, FetchError>;
@@ -89,27 +122,39 @@ type Outcome = Result<Arc<CimdDocument>, FetchError>;
 struct Failure {
     error: FetchError,
     busy: bool,
+    /// The host has an address the SSRF checks refuse, so not even a cached
+    /// copy of its document is served.
+    unsafe_host: bool,
 }
 
 impl Failure {
     fn failed(message: impl Into<String>) -> Self {
-        Self {
-            error: FetchError::new(message),
-            busy: false,
-        }
+        FetchError::new(message).into()
+    }
+
+    fn unreachable(message: impl Into<String>) -> Self {
+        FetchError::temporary(message).into()
     }
 
     fn busy(message: impl Into<String>) -> Self {
         Self {
-            error: FetchError::new(message),
             busy: true,
+            ..Self::unreachable(message)
+        }
+    }
+
+    fn unsafe_host(message: impl Into<String>) -> Self {
+        Self {
+            unsafe_host: true,
+            ..Self::failed(message)
         }
     }
 }
 
-/// How long a failed fetch is remembered, so that a URL that fails is not
-/// fetched again for every request.  Python remembers no failures.
-const FAILURE_TTL: f64 = 30.0;
+/// The most memory, in bytes, that a cached document may take.  A body of
+/// 5,120 bytes that holds many small JSON values takes up to 100 times its
+/// size once it is parsed.
+const MAX_FOOTPRINT: usize = 32 << 10;
 
 /// Fetches documents and caches them by the rules of their responses.
 ///
@@ -138,6 +183,7 @@ struct Shared {
     /// The places of the fetches running, shared with the manager's key
     /// sets.
     slots: FetchSlots,
+    warnings: Warnings,
     state: Mutex<State>,
 }
 
@@ -160,9 +206,18 @@ struct Inflight {
 /// What a request for a document does next.
 enum Step {
     Done(Outcome),
-    Wait(watch::Receiver<Option<Outcome>>),
-    Lead(Lead, Option<Entry>, watch::Receiver<Option<Outcome>>),
+    Wait(Waiting),
+    Lead(Lead, Option<Entry>, Waiting),
 }
+
+/// A fetch to wait for, and the copy to serve if it takes long.
+struct Waiting {
+    outcome: watch::Receiver<Option<Outcome>>,
+    stale: Option<Arc<CimdDocument>>,
+}
+
+/// How long a request waits for a refresh before it gets the stale copy.
+const STALE_WAIT: Duration = Duration::from_secs(2);
 
 /// The task that fetches a URL.  Dropping it, finished or not, takes the
 /// URL out of the fetches in progress, so a fetch that panics never leaves
@@ -214,6 +269,7 @@ impl DocumentFetcher {
             overall_timeout,
             limits,
             slots: FetchSlots::default(),
+            warnings: Warnings::default(),
             state: Mutex::new(State {
                 cache: Cache::new(cache_size, limits.max_staleness.as_secs_f64()),
                 inflight: HashMap::new(),
@@ -227,9 +283,10 @@ impl DocumentFetcher {
     /// checked.  A document whose `client_id`, without trailing slashes, is
     /// not `url` without trailing slashes is refused, as is one whose
     /// `jwks_uri` the SSRF checks refuse without resolving it.  A failure is
-    /// answered again for 30 seconds without a fetch.
+    /// answered again for 10 seconds without a fetch.
     pub(super) async fn fetch(&self, url: &str) -> Outcome {
-        let mut waiting = match self.0.next_step(url) {
+        let step = self.0.slots.wait(|| self.0.next_step(url)).await?;
+        let Waiting { mut outcome, stale } = match step {
             Step::Done(outcome) => return outcome,
             Step::Wait(waiting) => waiting,
             Step::Lead(lead, cached, waiting) => {
@@ -239,12 +296,21 @@ impl DocumentFetcher {
         };
         // The channel closes without an outcome only when the fetch task
         // panicked or the runtime is shutting down.
-        let outcome = waiting
-            .wait_for(Option::is_some)
-            .await
-            .ok()
-            .and_then(|outcome| outcome.clone());
-        outcome.unwrap_or(Err(FetchError::new("CIMD fetch stopped")))
+        let fetched = async {
+            let outcome = outcome.wait_for(Option::is_some).await.ok();
+            let outcome = outcome.and_then(|outcome| outcome.clone());
+            outcome.unwrap_or(Err(FetchError::temporary("CIMD fetch stopped")))
+        };
+        let Some(stale) = stale else {
+            return fetched.await;
+        };
+        // The refresh goes on in its own task, and requests until it ends
+        // get the stale copy at once.
+        let refreshed = tokio::time::timeout(STALE_WAIT, fetched).await;
+        refreshed.unwrap_or_else(|_| {
+            self.0.serve_stale_for_now(url);
+            Ok(stale)
+        })
     }
 
     /// The places of the fetches running, for the manager's key sets to
@@ -273,27 +339,37 @@ impl Shared {
         self.limits.max_staleness.as_secs_f64()
     }
 
-    fn next_step(self: &Arc<Self>, url: &str) -> Step {
+    /// The next step for a request for `url`, or why no fetch has a place and
+    /// there is no copy to serve stale.
+    fn next_step(self: &Arc<Self>, url: &str) -> Result<Step, FetchError> {
         let mut state = self.lock();
         let now = self.clock.now();
         let max_staleness = self.max_staleness();
         let cached = match state.cache.get(url) {
             Some(Slot::Document(entry)) if entry.is_fresh(now) => {
-                return Step::Done(Ok(entry.doc.clone()));
+                return Ok(Step::Done(Ok(entry.doc.clone())));
             }
             Some(Slot::Failed { until, error }) if now < *until => {
-                return Step::Done(Err(error.clone()));
+                return Ok(Step::Done(Err(error.clone())));
             }
             Some(Slot::Document(entry))
                 if now < entry.retry_at && entry.is_usable_stale(now, max_staleness) =>
             {
-                return Step::Done(Ok(entry.doc.clone()));
+                return Ok(Step::Done(Ok(entry.doc.clone())));
             }
             Some(Slot::Document(entry)) => Some(entry.clone()),
             _ => None,
         };
+        let usable = cached
+            .as_ref()
+            .filter(|entry| entry.is_usable_stale(now, max_staleness))
+            .map(|entry| entry.doc.clone());
         if let Some(inflight) = state.inflight.get(url) {
-            return Step::Wait(inflight.waiting.clone());
+            let outcome = inflight.waiting.clone();
+            return Ok(Step::Wait(Waiting {
+                outcome,
+                stale: usable,
+            }));
         }
         let domain = registrable_domain(url);
         let slot = self
@@ -302,8 +378,8 @@ impl Shared {
         let slot = match slot {
             Ok(slot) => slot,
             Err(busy) => {
-                let servable = cached.filter(|entry| entry.is_usable_stale(now, max_staleness));
-                return Step::Done(servable.map(|entry| entry.doc).ok_or(FetchError::new(busy)));
+                let refused = FetchError::temporary(busy);
+                return usable.map(|doc| Step::Done(Ok(doc))).ok_or(refused);
             }
         };
         let (outcome, waiting) = watch::channel(None);
@@ -317,23 +393,48 @@ impl Shared {
             url: url.to_owned(),
             outcome,
         };
-        Step::Lead(lead, cached, waiting)
+        let outcome = waiting;
+        Ok(Step::Lead(
+            lead,
+            cached,
+            Waiting {
+                outcome,
+                stale: usable,
+            },
+        ))
+    }
+
+    /// Serves the cached copy of `url` without waiting for its refresh.
+    fn serve_stale_for_now(&self, url: &str) {
+        let retry_at = self.clock.now() + f64::from(FAILURE_TTL);
+        if let Some(Slot::Document(entry)) = self.lock().cache.get_mut(url) {
+            entry.retry_at = retry_at;
+        }
     }
 
     /// What a request gets when the refresh of `url` failed at `now`: the
     /// cached document while it may be served stale, which is then served
-    /// without a fetch for 30 seconds unless the refresh was only refused
+    /// without a fetch for 10 seconds unless the refresh was only refused
     /// for lack of capacity, and otherwise the failure, which is answered
-    /// again for 30 seconds unless it was a refusal.
+    /// again for 10 seconds unless it was a refusal.
     fn failed(&self, url: &str, cached: Option<Entry>, failure: Failure, now: f64) -> Outcome {
-        let stale = cached.filter(|entry| entry.is_usable_stale(now, self.max_staleness()));
-        let retry_at = if failure.busy { 0.0 } else { now + FAILURE_TTL };
+        let stale = cached
+            .filter(|_| !failure.unsafe_host)
+            .filter(|entry| entry.is_usable_stale(now, self.max_staleness()));
+        let retry_at = if failure.busy {
+            0.0
+        } else {
+            now + f64::from(FAILURE_TTL)
+        };
         let slot = match stale {
             Some(entry) => {
                 let doc = entry.doc.clone();
                 let entry = Entry { retry_at, ..entry };
                 self.lock().cache.store(url, Slot::Document(entry), now);
-                tracing::warn!(client_id = url, error = %failure.error, "CIMD document refresh failed; serving the cached document");
+                let client_id = &*shortened(url);
+                self.warnings.log(now, |suppressed| {
+                    tracing::warn!(client_id, error = %failure.error, suppressed, "CIMD document refresh failed; serving the cached document");
+                });
                 return Ok(doc);
             }
             None if failure.busy => return Err(failure.error),
@@ -373,8 +474,16 @@ impl Shared {
         {
             Ok(Ok(response)) => response,
             Ok(Err(ssrf::Error::Limited(message))) => return Err(Failure::busy(message)),
+            Ok(Err(ssrf::Error::Unsafe(message))) => return Err(Failure::unsafe_host(message)),
+            Ok(Err(ssrf::Error::Unavailable(message))) => {
+                return Err(Failure::unreachable(message));
+            }
             Ok(Err(error)) => return Err(Failure::failed(error.to_string())),
-            Err(_) => return Err(Failure::failed(format!("Overall timeout exceeded: {url}"))),
+            Err(_) => {
+                return Err(Failure::unreachable(format!(
+                    "Overall timeout exceeded: {url}"
+                )));
+            }
         };
         let now = self.clock.now();
         if response.status == 304 {
@@ -396,6 +505,11 @@ impl Shared {
         let policy = CachePolicy::from_headers(&response.headers, now, self.default_ttl);
         let doc = CimdDocument::from_json(&response.body)
             .map_err(|error| Failure::failed(error.to_string()))?;
+        if doc.footprint() > MAX_FOOTPRINT {
+            return Err(Failure::failed(
+                "CIMD document has too many members to keep in memory",
+            ));
+        }
         if doc.client_id.trim_end_matches('/') != url.trim_end_matches('/') {
             let message = format!(
                 "CIMD client_id mismatch: document says '{}' but was fetched from '{url}'",
@@ -414,7 +528,11 @@ impl Shared {
 
 impl From<FetchError> for Failure {
     fn from(error: FetchError) -> Self {
-        Self { error, busy: false }
+        Self {
+            error,
+            busy: false,
+            unsafe_host: false,
+        }
     }
 }
 
@@ -440,7 +558,7 @@ fn check_jwks_uri(raw: &str) -> Result<(), FetchError> {
     } else {
         return Ok(());
     };
-    Err(FetchError(format!(
+    Err(FetchError::new(format!(
         "CIMD jwks_uri failed SSRF validation: {reason}"
     )))
 }

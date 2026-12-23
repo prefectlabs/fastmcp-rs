@@ -22,6 +22,10 @@ use super::{
 /// contents, takes effect soon.
 const MAX_LIFETIME: f64 = 3600.0;
 
+/// The longest `ETag` or `Last-Modified`, in bytes, that is kept.  A document
+/// with a longer one is fetched whole when it is stale.
+const MAX_VALIDATOR: usize = 1024;
+
 /// A cached document and what its response said about caching it.
 #[derive(Clone, Debug)]
 pub(super) struct Entry {
@@ -95,8 +99,8 @@ impl CachePolicy {
         };
         let expires_at = expires_at.min(now + MAX_LIFETIME);
         Self {
-            etag: joined(headers, &header::ETAG),
-            last_modified: joined(headers, &header::LAST_MODIFIED),
+            etag: validator(headers, &header::ETAG),
+            last_modified: validator(headers, &header::LAST_MODIFIED),
             expires_at,
             freshness_lifetime: (expires_at - now).max(0.0),
             no_store: directives.iter().any(|d| d == "no-store"),
@@ -155,6 +159,10 @@ fn joined(headers: &HeaderMap, name: &HeaderName) -> Option<HeaderValue> {
         .filter(|value| !value.is_empty())
 }
 
+fn validator(headers: &HeaderMap, name: &HeaderName) -> Option<HeaderValue> {
+    joined(headers, name).filter(|value| value.len() <= MAX_VALIDATOR)
+}
+
 fn text(headers: &HeaderMap, name: &HeaderName) -> Option<String> {
     let value = joined(headers, name)?;
     Some(String::from_utf8_lossy(value.as_bytes()).into_owned())
@@ -193,23 +201,28 @@ pub(super) enum Slot {
 }
 
 impl Slot {
-    /// Whether the slot still answers requests: a document that is fresh
-    /// or may be served stale, or a failure not yet due for a retry.
-    fn is_live(&self, now: f64, max_staleness: f64) -> bool {
-        match self {
-            Self::Document(entry) => entry.is_usable_stale(now, max_staleness),
-            Self::Failed { until, .. } => now < *until,
-        }
+    /// Whether the slot is a document too old to serve, even stale.
+    fn is_expired_document(&self, now: f64, max_staleness: f64) -> bool {
+        matches!(self, Self::Document(entry) if !entry.is_usable_stale(now, max_staleness))
+    }
+
+    fn is_expired_failure(&self, now: f64) -> bool {
+        matches!(self, Self::Failed { until, .. } if *until <= now)
     }
 }
+
+/// How many slots a domain may hold without being the first to lose one
+/// when the cache is full, so that an ordinary site with a few documents is
+/// not taken for a flood.
+const FEW: usize = 4;
 
 /// The documents and failures of recent fetches, at most `capacity` of
 /// them, and at most a sixteenth of that (at least 1) for one registrable
 /// domain.  A new slot always gets in.  When its domain has its share, it
 /// takes the place of one of that domain's slots; otherwise, when the
 /// cache is full, the slots that are no longer live go first, and then one
-/// of the slots of the domain that holds the most, one with a stale slot
-/// first among those that hold as many.  Within a domain a stale
+/// of the slots of the domain that holds the most, if it holds more than
+/// four, or else the slot used least recently.  Within a domain a stale
 /// document or a failure goes before a fresh document, and the least
 /// recently used first.  So a flood of documents from a few domains
 /// replaces only their own slots and those of the next fullest domains,
@@ -246,16 +259,23 @@ impl Cache {
 
     /// The slot for `url`, which now counts as its most recent use.
     pub(super) fn get(&mut self, url: &str) -> Option<&Slot> {
+        self.get_mut(url).map(|slot| &*slot)
+    }
+
+    /// [`get`](Self::get), to change the slot in place.
+    pub(super) fn get_mut(&mut self, url: &str) -> Option<&mut Slot> {
         self.uses += 1;
         let held = self.slots.get_mut(url)?;
         held.used = self.uses;
-        Some(&held.slot)
+        Some(&mut held.slot)
     }
 
     pub(super) fn store(&mut self, url: &str, slot: Slot, now: f64) {
         if self.capacity == 0 {
             return;
         }
+        self.slots
+            .retain(|_, held| !held.slot.is_expired_failure(now));
         let domain = registrable_domain(url);
         if !self.slots.contains_key(url) {
             let share = (self.capacity / 16).max(1);
@@ -265,10 +285,9 @@ impl Cache {
             } else if self.slots.len() >= self.capacity {
                 let max_staleness = self.max_staleness;
                 self.slots
-                    .retain(|_, held| held.slot.is_live(now, max_staleness));
+                    .retain(|_, held| !held.slot.is_expired_document(now, max_staleness));
                 if self.slots.len() >= self.capacity {
-                    let fullest = self.fullest_domain(now);
-                    self.evict_from(&fullest, now);
+                    self.evict(now);
                 }
             }
         }
@@ -280,6 +299,23 @@ impl Cache {
 
     pub(super) fn remove(&mut self, url: &str) {
         self.slots.remove(url);
+    }
+
+    /// Drops one slot to make room: one of the domain that holds the most
+    /// when that is more than [`FEW`], and otherwise a failure, or the
+    /// document used least recently.
+    fn evict(&mut self, now: f64) {
+        let fullest = self.fullest_domain(now);
+        let slots = self.slots.values();
+        if slots.filter(|held| held.domain == fullest).count() > FEW {
+            return self.evict_from(&fullest, now);
+        }
+        let oldest = self
+            .slots
+            .iter()
+            .min_by_key(|(_, held)| (matches!(held.slot, Slot::Document(_)), held.used));
+        let victim = oldest.map(|(url, _)| url.clone());
+        self.slots.retain(|url, _| Some(url) != victim.as_ref());
     }
 
     /// Drops one slot of `domain`: a stale document or a failure before a
@@ -519,7 +555,20 @@ mod tests {
     }
 
     #[test]
-    fn a_full_cache_evicts_a_stale_document_before_a_fresher_one() {
+    fn a_full_cache_drops_every_document_too_old_to_serve() {
+        let mut cache = Cache::new(3, 0.0);
+        cache.store(&at("old"), hour_long(), 0.0);
+        cache.store(&at("older"), hour_long(), 0.0);
+        cache.store(&at("fresh"), fetched_at(3000.0), 3000.0);
+        cache.store(&at("new"), hour_long(), 3700.0);
+        assert_eq!(
+            held(&mut cache, &["old", "older", "fresh", "new"]),
+            ["fresh", "new"]
+        );
+    }
+
+    #[test]
+    fn a_full_cache_keeps_a_stale_document_in_use_over_a_fresher_one() {
         let mut cache = Cache::new(2, 86_400.0);
         cache.store(&at("stale"), hour_long(), 0.0);
         cache.store(&at("fresh"), fetched_at(3000.0), 3000.0);
@@ -527,7 +576,7 @@ mod tests {
         cache.store(&at("new"), hour_long(), 3700.0);
         assert_eq!(
             held(&mut cache, &["stale", "fresh", "new"]),
-            ["fresh", "new"]
+            ["stale", "new"]
         );
     }
 
@@ -573,23 +622,19 @@ mod tests {
         );
     }
 
-    /// Two domains with one document each, stored first, then 15 domains
-    /// with two each, which fills the cache, then one more.
-    fn full_then_one_more() -> Vec<String> {
-        let pairs = (0..15).flat_map(|n| [format!("a.p{n}"), format!("b.p{n}")]);
-        names(&["s1", "s2"])
-            .into_iter()
-            .chain(pairs)
-            .chain(names(&["new"]))
-            .collect()
-    }
-
+    /// Six domains with one document each, stored first, then 15 domains
+    /// with six each, their share, which fills the cache, then one more.
     #[test]
     fn a_full_cache_evicts_from_the_domain_holding_the_most_documents() {
-        let mut cache = storing(&full_then_one_more());
+        let mut cache = Cache::new(96, 0.0);
+        let singles = (0..6).map(|n| format!("s{n}"));
+        let floods = (0..90).map(|n| format!("d{}.p{}", n % 6, n / 6));
+        for name in singles.chain(floods).chain(names(&["new"])) {
+            cache.store(&at(&name), hour_long(), 0.0);
+        }
         assert_eq!(
-            held(&mut cache, &["s1", "s2", "a.p0", "b.p0", "new"]),
-            ["s1", "s2", "b.p0", "new"]
+            held(&mut cache, &["s0", "s5", "d0.p0", "d1.p0", "new"]),
+            ["s0", "s5", "d1.p0", "new"]
         );
     }
 

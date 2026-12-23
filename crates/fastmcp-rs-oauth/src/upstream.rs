@@ -39,10 +39,10 @@ const MAX_RESPONSE: usize = 1 << 20;
 /// Why the upstream provider did not issue tokens.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum UpstreamError {
-    /// It answered with an OAuth error.
+    /// It refused, with an OAuth error or a 4xx status.
     #[error("the upstream provider answered {error}")]
     OAuth {
-        /// The `error` member.
+        /// The `error` member, or the status without one.
         error: String,
     },
     /// The request failed, or the answer was not a token response.  The
@@ -133,7 +133,18 @@ impl UpstreamClient {
         if status >= 500 {
             return Err(UpstreamError::Failed(format!("status {status}")));
         }
-        let Ok(Value::Object(mut token)) = serde_json::from_slice::<Value>(&body) else {
+        let parsed = serde_json::from_slice::<Value>(&body);
+        // Python reads a 4xx response without an error member as a token,
+        // and fails later; refusing it here gives the same outcome sooner.
+        if status >= 400
+            && !parsed
+                .as_ref()
+                .is_ok_and(|answer| answer.get("error").is_some())
+        {
+            let error = format!("status {status}");
+            return Err(UpstreamError::OAuth { error });
+        }
+        let Ok(Value::Object(mut token)) = parsed else {
             return Err(UpstreamError::Failed(
                 "the response is not a JSON object".into(),
             ));
@@ -143,11 +154,6 @@ impl UpstreamClient {
                 .as_str()
                 .map_or_else(|| status.to_string(), str::to_owned);
             return Err(UpstreamError::OAuth { error });
-        }
-        // Python reads a 4xx response without an error member as a token,
-        // and fails later; refusing it here gives the same outcome sooner.
-        if status >= 400 {
-            return Err(UpstreamError::Failed(format!("status {status}")));
         }
         if token
             .get("access_token")

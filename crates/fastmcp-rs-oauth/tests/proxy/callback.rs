@@ -1,7 +1,8 @@
 //! The callback the upstream provider sends the user back to.
 
 use axum::http::StatusCode;
-use fastmcp::store::Store as _;
+use fastmcp::store::{Store as _, Ttl};
+use fastmcp_oauth::{Consent, cimd::CimdClientManager};
 use rstest::rstest;
 
 use crate::support::{Env, REDIRECT};
@@ -209,5 +210,58 @@ async fn a_redirect_uri_with_text_a_header_cannot_hold_is_percent_encoded() {
             .starts_with("http://localhost:3000/caf%C3%A9?code="),
         "{}",
         callback.body
+    );
+}
+
+/// The client's metadata document was there when the user left for the
+/// provider.  No name under `.invalid` resolves.
+#[rstest]
+#[case::callback(Consent::Disabled, "/auth/callback?code=c&state=")]
+#[case::consent_page(Consent::Required, "/consent?txn_id=")]
+#[tokio::test]
+async fn a_client_whose_document_cannot_be_fetched_now_is_told_to_try_again(
+    #[case] consent: Consent,
+    #[case] page: &str,
+) {
+    let env = Env::start().await;
+    let builder = env.builder().consent(consent);
+    let proxy = env.serve(builder.cimd(CimdClientManager::new()));
+    let client_id = proxy.register().await;
+    let location = url::Url::parse(&proxy.upstream_location(&client_id).await).unwrap();
+    let mut query = location.query_pairs();
+    let id = query
+        .find(|(k, _)| k == "state" || k == "txn_id")
+        .unwrap()
+        .1;
+    let collection = "mcp-oauth-transactions";
+    let stored = env.store.get(collection, &id).await.unwrap();
+    let mut transaction = stored.unwrap();
+    let document = "https://client.invalid/metadata.json";
+    transaction.insert("client_id".into(), document.into());
+    let put = env.store.put(collection, &id, transaction, Ttl::Never);
+    put.await.unwrap();
+
+    let answer = proxy.get(&format!("{page}{id}")).await;
+
+    assert_eq!(
+        (answer.status, answer.header("retry-after")),
+        (StatusCode::SERVICE_UNAVAILABLE, "10")
+    );
+}
+
+#[tokio::test]
+async fn a_token_request_waits_for_the_clients_document_to_come_back() {
+    let env = Env::start().await;
+    let proxy = env.serve(env.builder().cimd(CimdClientManager::new()));
+
+    let document = "https://client.invalid/metadata.json";
+    let answer = proxy.refresh(document, "any").await;
+
+    assert_eq!(
+        (answer.status, answer.text("error")),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "temporarily_unavailable".to_owned()
+        )
     );
 }

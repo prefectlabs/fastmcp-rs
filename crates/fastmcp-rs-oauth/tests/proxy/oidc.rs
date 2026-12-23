@@ -11,7 +11,7 @@ use fastmcp_oauth::{
 use rstest::rstest;
 use serde_json::{Value, json};
 
-use crate::support::{BASE, Env, SIGNING_KEY};
+use crate::support::{BASE, Env, SIGNING_KEY, warnings};
 
 /// A discovery document for the fake provider that follows the rules, with
 /// its keys at `jwks_uri`.
@@ -405,5 +405,49 @@ async fn the_proxy_serves_its_callback() {
     assert_eq!(
         proxy.get("/auth/callback").await.status,
         StatusCode::BAD_REQUEST
+    );
+}
+
+/// A proxy whose own verifier replaces the default one.
+fn lenient(builder: OidcProxyBuilder) -> OidcProxyBuilder {
+    builder.verifier(fastmcp_auth::StaticTokenVerifier::new::<String>([]))
+}
+
+#[rstest]
+#[case::no_audience(|b| b, true)]
+#[case::an_audience(|b: OidcProxyBuilder| b.audience("https://api.example.com"), false)]
+#[case::checked_elsewhere(OidcProxyBuilder::any_audience, false)]
+#[case::id_tokens(|b: OidcProxyBuilder| b.verify_id_token(true), false)]
+#[case::a_custom_verifier(lenient, false)]
+#[tokio::test]
+async fn accepting_tokens_for_any_audience_warns(
+    #[case] configure: fn(OidcProxyBuilder) -> OidcProxyBuilder,
+    #[case] warns: bool,
+) {
+    let env = Env::start().await;
+    let idp = FakeIdp::start().await.unwrap();
+    serve_document(&env, &document(&env, &idp.jwks_uri()));
+
+    let warned = warnings(async {
+        drop(configure(oidc(&env)).discover().await.unwrap());
+    })
+    .await;
+
+    // One warning, in the terms of this builder: setting an audience also
+    // sends it to the provider, which not every provider takes.
+    assert_eq!(
+        warned.matches("WARN").count(),
+        usize::from(warns),
+        "{warned}"
+    );
+    assert_eq!(
+        warned.contains("which also sends it to the provider"),
+        warns,
+        "{warned}"
+    );
+    assert_eq!(
+        warned.contains("OidcProxyBuilder::verifier"),
+        warns,
+        "{warned}"
     );
 }

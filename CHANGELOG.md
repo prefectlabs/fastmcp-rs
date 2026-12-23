@@ -41,6 +41,77 @@ the `client-auth` feature, and governor for the `rate-limit` feature.
 - A list change through multiple mount paths reaches each listener
   once when the listener can see the changed component on any path.
 
+- A command proxy's log message is forwarded only while exactly one request
+  is in progress on its connection, and not after a request that ended with
+  no answer until a later one is answered, so overlapping and cancelled
+  requests no longer send one caller's messages to another.
+
+- The first request after a proxied command exits while idle starts it again
+  and succeeds, in place of failing.
+
+- A proxied command that exits during a request, or before it answers one, is
+  started again at once the first time and then after 100 milliseconds,
+  doubling to 30 seconds, until a request succeeds. A failed start follows the
+  same schedule, so the start after the first failure no longer waits.
+
+- With auth, the MCP endpoint checks the bearer token before the method, so a
+  GET without a valid token gets 401 with the `WWW-Authenticate` challenge,
+  not 405.
+
+- `OidcProxyBuilder` without an `audience` logs a warning of its own, which
+  says what setting `audience` sends to the provider and how to check the
+  audience without that. `any_audience`, there and on `JwtVerifierBuilder`,
+  leaves the warning out for a caller with another check.
+
+- The `fastmcp-rs-oauth` routes read at most 64 KiB of a request body, down
+  from 4 MiB, since they read it before they know the caller.
+
+- A request's headers must arrive within 10 seconds and its body within 30,
+  which `HttpConfig::request_body_timeout` changes. A late body gets 408.
+  Slow calls and open `subscriptions/listen` streams are not cut off. A
+  timeout of zero panics.
+
+- A 500 from the MCP endpoint or an OAuth route is logged once, at error level,
+  with its route. An authorization code no longer reaches the log when its
+  record cannot be read.
+
+- An upstream refresh that fails because the provider is down, and a key set
+  that cannot be fetched, are logged as warnings. A refresh the provider
+  refuses stays at debug level.
+
+- A handler error after the caller cancelled its request or hung up is logged
+  at info level, by `LoggingMiddleware` and `ErrorHandlingMiddleware` too.
+
+- `FileStore::cull` and a directory resource's listing stop when their caller
+  does.
+
+- A request to a proxied command that exits is sent again only when none of it
+  can have reached the program, and a list only before its first page was
+  asked for.
+
+- A `ToolTransform` that only renames, hides or sets defaults no longer checks
+  a proxied tool's arguments, which its backend does. `Provider::proxies_tool`
+  says which tools are proxied.
+
+- Memory that callers without a token can take is bounded: a client ID and a
+  `resource` are at most 2,048 bytes, a `code_challenge` 128 and a registration 16 KiB, and
+  client metadata documents, key sets, response validators and remembered
+  errors have limits. Expired failures are dropped at once.
+
+- A client whose metadata document cannot be fetched now gets 503 with
+  `temporarily_unavailable` and `Retry-After`, not 401. A stale document is served after 2
+  seconds when its host hangs, and not at all when the host has an address
+  that is refused. `ssrf::Error::Unavailable` tells a fetch that may succeed
+  later from one that was refused.
+
+- Slow or throwaway client metadata documents no longer keep out a document in
+  use: a fetch waits up to 5 seconds for a place, refreshes have their own,
+  and a full cache drops the least recently used document.
+
+- Warnings that anyone can cause, about client metadata documents and
+  assertions, are logged at most 10 times a minute each and with at most 256
+  bytes of the caller's text.
+
 ### Added
 
 - [Runnable examples](examples/README.md) pair FastMCP for Python examples
@@ -533,8 +604,7 @@ the `client-auth` feature, and governor for the `rate-limit` feature.
   routes, behind the same checks, for an application that mounts
   `http_service_with(&config)`; two routes at one path, or a path axum
   would read as a pattern, are `Error::InvalidAuthRoute`.  Methods other
-  than POST and DELETE on the endpoint get 405 before the token check, as
-  in Python.  `AccessToken` gains
+  than POST on the endpoint get 405 after the token check.  `AccessToken` gains
   `subject` and `original_client_id`.
 - Auth checks, Python FastMCP's component authorization
   ([docs/auth-checks.md](docs/auth-checks.md)): `require_scopes`,
@@ -630,8 +700,7 @@ the `client-auth` feature, and governor for the `rate-limit` feature.
   this crate refuses on purpose: a cross-origin request to `/token`,
   `/register`, or `/revoke` is refused by the server's Origin check;
   registration refuses redirect URIs the client's `application_type` may
-  not use, such as `javascript:`, stores no `jwks` or `jwks_uri`, and
-  reads at most 64 KiB; an authorization request for another RFC 8707
+  not use, such as `javascript:`, and stores no `jwks` or `jwks_uri`; an authorization request for another RFC 8707
   resource gets `invalid_target`, and an access token not issued for this
   server's MCP endpoint is refused; and the
   identity assertion grant is for confidential clients unless

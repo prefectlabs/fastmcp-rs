@@ -1,6 +1,11 @@
 //! What a client sees when its body is too large or the provider fails:
 //! a 413, or a 500 that never repeats the provider's error.
 
+use std::{
+    io,
+    sync::{Arc, Mutex},
+};
+
 use axum::{
     body::{Body, Bytes},
     http::{Request, StatusCode},
@@ -12,8 +17,8 @@ use crate::support::{
     register, routes_of, send, server,
 };
 
-/// One byte over the 4 MiB limit.
-const TOO_LARGE: usize = 4 * 1024 * 1024 + 1;
+/// One byte over the 64 KiB limit.
+const TOO_LARGE: usize = 64 * 1024 + 1;
 
 /// A body of [`TOO_LARGE`] bytes with its length declared.
 fn declared(path: &str) -> Request<Body> {
@@ -26,8 +31,7 @@ fn declared(path: &str) -> Request<Body> {
 
 /// A body of [`TOO_LARGE`] bytes in 1 KiB chunks, without a length.
 fn streamed(path: &str) -> Request<Body> {
-    let chunks =
-        (0..=TOO_LARGE / 1024).map(|_| Ok::<_, std::io::Error>(Bytes::from(vec![b'a'; 1024])));
+    let chunks = (0..=TOO_LARGE / 1024).map(|_| Ok::<_, io::Error>(Bytes::from(vec![b'a'; 1024])));
     Request::post(path)
         .header("content-type", "application/x-www-form-urlencoded")
         .body(Body::from_stream(futures::stream::iter(chunks)))
@@ -36,7 +40,7 @@ fn streamed(path: &str) -> Request<Body> {
 
 #[rstest]
 #[tokio::test]
-async fn a_body_over_four_mebibytes_is_too_large(
+async fn a_body_over_64_kib_is_too_large(
     #[values("/token", "/register", "/revoke", "/authorize")] path: &str,
     #[values(declared, streamed)] request: fn(&str) -> Request<Body>,
 ) {
@@ -49,7 +53,8 @@ async fn a_body_over_four_mebibytes_is_too_large(
 #[tokio::test]
 async fn a_body_at_the_limit_is_read() {
     let router = routes_of(&server(Behavior::Normal));
-    let body = format!("client_id=nobody&pad={}", "a".repeat(4 * 1024 * 1024 - 21));
+    let body = format!("client_id=nobody&pad={}", "a".repeat(TOO_LARGE - 22));
+    assert_eq!(body.len(), TOO_LARGE - 1);
     let answer = send(&router, post("/token", &body, &[])).await;
     assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
 }
@@ -84,4 +89,57 @@ async fn a_provider_failure_at_the_token_endpoint_is_a_500_without_its_text(
     assert_eq!(answer.header("content-type"), "text/plain; charset=utf-8");
     assert_eq!(answer.body, "Internal Server Error");
     assert!(!answer.body.contains(FAILURE));
+}
+
+/// Collects what a subscriber writes.
+#[derive(Clone, Default)]
+struct Written(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for Written {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[rstest]
+#[case::authorize("get_client", "/authorize")]
+#[case::register("register_client", "/register")]
+#[case::token("get_client", "/token")]
+#[case::revoke("get_client", "/revoke")]
+#[tokio::test]
+async fn a_500_is_logged_once_with_its_route(#[case] method: &'static str, #[case] route: &str) {
+    let server = server(Behavior::Fail(method));
+    register(&server, vec![public_client("c")]).await;
+    let secret = "client_id=c&code=s3cret-code&token=s3cret-token&grant_type=authorization_code";
+    let body = match route {
+        "/register" => r#"{"redirect_uris": ["http://localhost/cb"]}"#,
+        _ => secret,
+    };
+    let content = match route {
+        "/register" => "application/json",
+        _ => "application/x-www-form-urlencoded",
+    };
+    let request = Request::post(route).header("content-type", content);
+    let written = Written::default();
+    let writer = written.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+
+    let guard = tracing::subscriber::set_default(subscriber);
+    let answer = send(&routes_of(&server), request.body(Body::from(body)).unwrap()).await;
+    drop(guard);
+
+    let logged = String::from_utf8(written.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(answer.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(logged.matches("ERROR").count(), 1, "{logged}");
+    assert!(logged.contains(&format!("route=\"{route}\"")), "{logged}");
+    assert!(logged.contains(FAILURE), "{logged}");
+    assert!(!logged.contains("s3cret"), "{logged}");
 }

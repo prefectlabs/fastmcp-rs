@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use super::{
     ACCESS_TOKEN_EXPIRY, ACCESS_TOKEN_EXPIRY_NO_REFRESH, Core, MAX_UPSTREAM_LIFETIME,
-    REFRESH_REUSE_GRACE, failed,
+    REFRESH_REUSE_GRACE, code_failed, failed,
     hooks::{ClaimsError, JsonObject, extract_claims, guard},
     py_time,
     records::{
@@ -82,11 +82,12 @@ impl Core {
         code: &str,
     ) -> Result<Option<AuthorizationCode>, ProviderError> {
         let codes = &self.records.codes;
-        let Some(record) = codes.get(code).await.map_err(failed)? else {
+        let Some(record) = codes.get(code).await.map_err(code_failed(code))? else {
             return Ok(None);
         };
         if self.py_now() > record.expires_at {
-            codes.delete(code).await.map_err(failed)?;
+            let deleted = codes.delete(code).await;
+            deleted.map_err(code_failed(code))?;
             return Ok(None);
         }
         let resource = self.jwt().map(|issuer| issuer.audience);
@@ -124,7 +125,8 @@ impl Core {
         let codes = &self.records.codes;
         // The code was loaded a moment ago, so only a concurrent exchange
         // finds it gone.
-        let record = codes.get(&code.code).await.map_err(failed)?;
+        let record = codes.get(&code.code).await;
+        let record = record.map_err(code_failed(&code.code))?;
         let record = record.ok_or_else(|| invalid_grant("Authorization code not found"))?;
         let idp = record.idp_tokens;
         // A lifetime that is not positive means the upstream access token
@@ -141,7 +143,8 @@ impl Core {
             .unwrap_or(code.scopes);
         let translate = || self.hooks.translate_scopes_from_idp(granted);
         let granted = guard("translate_scopes_from_idp", translate).map_err(failed)?;
-        if !codes.delete(&code.code).await.map_err(failed)? {
+        let deleted = codes.delete(&code.code).await;
+        if !deleted.map_err(code_failed(&code.code))? {
             return Err(invalid_grant("Authorization code already used"));
         }
         let upstream_refresh = idp

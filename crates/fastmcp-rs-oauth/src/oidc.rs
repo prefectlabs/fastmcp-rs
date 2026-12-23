@@ -423,6 +423,12 @@ fn matches_issuer_url(candidate: &[&str], fetched: &[&str]) -> bool {
             })
 }
 
+/// The warning that the default verifier checks no audience.
+const NO_AUDIENCE: &str = "the OIDC proxy has no audience, so it accepts access tokens the provider issued for any resource. \
+    Set OidcProxyBuilder::audience to the audience they name, which also sends it to the provider as the audience parameter. \
+    If the provider does not take that parameter, or its tokens name the client ID, \
+    leave it unset and check the tokens' audience with OidcProxyBuilder::verifier.";
+
 /// Configures an [`OAuthProxy`] for an OIDC provider from its
 /// discovery document: Python `FastMCP`'s `OIDCProxy`.
 /// [`discover`](Self::discover) fetches the document and returns the
@@ -435,6 +441,7 @@ pub struct OidcProxyBuilder {
     base_url: String,
     discovery: DiscoveryOptions,
     audience: Option<String>,
+    any_audience: bool,
     algorithm: Option<Algorithm>,
     required_scopes: Option<Vec<String>>,
     verify_id_token: bool,
@@ -466,6 +473,7 @@ impl OidcProxyBuilder {
             base_url: base_url.into(),
             discovery: DiscoveryOptions::new(),
             audience: None,
+            any_audience: false,
             algorithm: None,
             required_scopes: None,
             verify_id_token: false,
@@ -482,8 +490,28 @@ impl OidcProxyBuilder {
     /// The audience the provider's access tokens name.  It is sent as the
     /// `audience` parameter to the provider's authorization and token
     /// endpoints, and the default verifier checks it.
+    ///
+    /// Without one, the default verifier checks no audience, as in Python,
+    /// so the proxy accepts access tokens the provider issued for any
+    /// resource, and [`discover`](Self::discover) logs a warning.  For a
+    /// provider that takes no `audience` parameter, such as one whose
+    /// access tokens name the client ID, leave it unset and give
+    /// [`verifier`](Self::verifier) a verifier with the audience, which
+    /// sends the provider nothing.  With
+    /// [`verify_id_token`](Self::verify_id_token) the verifier checks the
+    /// ID token's audience whatever this is.
     pub fn audience(mut self, audience: impl Into<String>) -> Self {
         self.audience = Some(audience.into());
+        self
+    }
+
+    /// Leaves out the warning that the default verifier checks no
+    /// [`audience`](Self::audience), for a caller that checks in another
+    /// way whom a token is for, such as by a claim in
+    /// [`OAuthProxyBuilder::map_verifier`].  It changes nothing about which
+    /// tokens are accepted.
+    pub fn any_audience(mut self) -> Self {
+        self.any_audience = true;
         self
     }
 
@@ -623,8 +651,14 @@ impl OidcProxyBuilder {
         if self.verify_id_token {
             builder = builder.audience(self.client_id.clone());
         } else {
+            // The verifier's own warning says neither what this builder's
+            // audience sends to the provider nor how to do without that, so
+            // the proxy gives its own.
+            builder = builder.any_audience();
             if let Some(audience) = &self.audience {
                 builder = builder.audience(audience.clone());
+            } else if !self.any_audience {
+                tracing::warn!("{NO_AUDIENCE}");
             }
             if let Some(scopes) = &self.required_scopes {
                 builder = builder.required_scopes(scopes.clone());

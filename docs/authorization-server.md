@@ -110,13 +110,13 @@ The endpoints check every request before they call the provider:
   may not use, under RFC 7591 and SEP-837: a `web` client must use https
   on a host that is not loopback, and a `native` client, the default, a
   custom scheme, https, or http on a loopback host. Neither may use
-  `javascript:`, `data:`, `file:`, or `vbscript:`. Registration also
-  refuses a body over 64 KiB.
-- Every endpoint answers 413 to a body over 4 MiB, as the MCP SDK does,
-  or over the server's `max_request_body_bytes` when that is lower. An
-  application that mounts the routes itself sets the second limit with
-  axum's `DefaultBodyLimit` layer; without one, axum's default of 2 MB
-  applies.
+  `javascript:`, `data:`, `file:`, or `vbscript:`.
+- Every endpoint answers 413 to a body over 64 KiB, because anyone can send
+  one without signing in, or over the server's `max_request_body_bytes`
+  when that is lower. Registrations, token requests with client assertions,
+  and consent forms are a few kilobytes. A body that takes longer to arrive
+  than the server's [`request_body_timeout`](running.md#request-timeouts)
+  gets 408.
 - Every code is for this server's MCP endpoint as its RFC 8707
   `resource`: a request that names another resource gets
   `invalid_target`, and one that names none gets the endpoint. The server
@@ -219,9 +219,11 @@ What the provider must do itself:
 
 Return `ProviderError::Authorize`, `ProviderError::Token`, or
 `ProviderError::Registration` to send an OAuth error to the client. Any
-other error, `ProviderError::Failed`, is logged and answered with 500, or
-`server_error` at `/authorize`, without its text, which can name a store
-or an upstream service.
+other error, `ProviderError::Failed`, is logged at error level with the
+endpoint's path and answered with 500, or `server_error` at `/authorize`,
+without its text, which can name a store or an upstream service. Keep tokens,
+codes and secrets out of that text, since the log holds it.
+`ProviderError::Unavailable` answers 503 and asks the client to try again.
 
 `InMemoryOAuthProvider` keeps everything in memory and authorizes every
 request at once, without a login: it is for tests and development. Codes
@@ -287,18 +289,23 @@ narrowed to the server's `required_scopes`, and without those a document
 client gets no scope, as in Python. It never gets the identity assertion
 grant, which registration refuses too.
 
+A client ID over 2,048 bytes names no client. A document may take at most
+32 KiB of memory once it is parsed, which bounds how many small members it
+has, and an `ETag` or `Last-Modified` over 1,024 bytes is not kept.
+
 The documents are fetched through `fastmcp_auth::ssrf`, so a client ID
 cannot point the server at an internal address. One fetch runs per URL
-at a time, and a failed fetch is remembered for 30 seconds. A fetch can
+at a time, and a failed fetch is remembered for 10 seconds. A fetch can
 take its whole 30-second timeout when the server answers slowly, so the
-manager limits how many run at once, and a request past a limit resolves
-no client:
+manager limits how many run at once. A fetch past a limit waits up to 5
+seconds for a place:
 
-- at most 128 in all, of which 32 are kept for refreshes of documents
-  already in the cache, so new client IDs can hold at most 96;
+- at most 128 of new documents and key sets, and 64 refreshes of documents
+  already in the cache, so new client IDs cannot hold up a refresh;
 - at most 4 against one registrable domain by the public suffix list
   (`example.com` for `a.example.com`, `example.co.uk` for
-  `a.example.co.uk`), so 16 slow fetches need 16 domains;
+  `a.example.co.uk`), so 16 slow fetches need 4 domains. Refreshes of
+  cached documents have 4 places of their own at each domain;
 - at most 32 against one resolved address, so many domains that point at
   one slow server share its 32. It is 8 times the per-domain limit
   because CDNs and static hosts put many unrelated sites on one address;
@@ -307,25 +314,35 @@ no client:
 
 These limits count document and key set fetches together.
 
-When the refresh of a cached document is refused by these limits or
-fails, the manager serves the stale document instead, for up to an hour
-past its freshness (`max_staleness` on the builder changes that), unless
-its response said `no-cache`. After a failed refresh it serves the stale
-document for 30 seconds before it tries again. Python serves no stale
+A client whose document cannot be fetched now gets 503 with
+`temporarily_unavailable` and `Retry-After: 10`, from `/authorize` too: no
+fetch had a place, or the host did not resolve, connect, or answer, or
+answered 429 or a 5xx status. A document that is not there or is not valid
+still means an unknown client. A failed fetch is logged as a warning at most
+10 times a minute and with at most 256 bytes of the URL and of the error,
+since anyone can cause one.
+
+When the refresh of a cached document is refused by these limits,
+fails, or takes over 2 seconds, the manager serves the stale document
+instead, for up to an hour past its freshness (`max_staleness` on the
+builder changes that), unless its response said `no-cache` or the host now
+has an address the SSRF checks refuse. After such a refresh it serves the
+stale document for 10 seconds before it tries again. Python serves no stale
 document. A document stays fresh for at most an hour, whatever its
 response says; Python has no limit. One registrable domain may hold at
 most a sixteenth of the cache, and a new document from a domain at its
 share replaces one of that domain's. A full cache makes room for a new
 document by dropping the documents it can no longer serve, then one
-from the domain that holds the most. Within a domain a stale document or
-a failure goes first, then the least recently used fresh document. So a
+from the domain that holds the most, if it holds more than four, or else a
+failure or the least recently used document. Within a domain a stale document
+or a failure goes first, then the least recently used fresh document. So a
 flood of documents from a few domains cannot push out other clients'
 documents, and documents that claim to stay fresh for days cannot keep
 new client IDs out of the cache. Python drops the oldest entry.
 
 A document's `jwks_uri` key set is fetched through the same SSRF-safe
-fetcher, at most 64 KiB, and cached by its URL alone for an hour, 100
-sets at most, so neither the client nor the assertion's algorithm makes
+fetcher, at most 64 KiB and 100 keys, and cached by its URL alone for an
+hour, 100 sets at most, so neither the client nor the assertion's algorithm makes
 a second copy. A key set fetch takes a place among the fetches above as
 a new URL does, and it runs only while a request waits for it: requests
 for the same URL share it, and when the last one hangs up the fetch
@@ -401,8 +418,10 @@ behavior of Python's that keeps a client from working:
   Python registers any URI that parses, and checks the type only for its
   OAuth proxy's clients.
 - Registration does not store `jwks` or `jwks_uri`, which the server
-  never reads, since it refuses `private_key_jwt` registrations, and reads
-  at most 64 KiB. Python stores both and reads up to 4 MiB.
+  never reads, since it refuses `private_key_jwt` registrations. Python
+  stores both.
+- Every endpoint reads at most 64 KiB of a body. Python's limit is 4 MiB,
+  and its token endpoint has none.
 - `/revoke` requires a `client_secret` member only from a client
   registered for `client_secret_post`. A public client revokes with its
   `client_id` alone, and a `client_secret_basic` client with its `Basic`
@@ -426,8 +445,13 @@ behavior of Python's that keeps a client from working:
 - Document clients never get the identity assertion grant. The `jti` record is
   capped per client rather than for the whole server, where one client
   could fill it and lock every other client out for five minutes.
-- Document and key set fetches are capped at 128 at once and a failure
-  is remembered for 30 seconds; Python fetches again for every request.
+- Document and key set fetches are capped at 128 at once, and a failure
+  is remembered for 10 seconds; Python fetches again for every request.
+- A client whose document cannot be fetched now gets 503. Python answers as
+  for an unknown client, with 401 or 400.
+- A client ID and a `resource` are at most 2,048 bytes, a `code_challenge` 128,
+  and the metadata of a registration 16 KiB, since the server keeps what it is sent. Python
+  has no limits.
 - A cross-origin request to `/token`, `/register`, or `/revoke` is
   refused by the server's Origin check. Python sends CORS headers that let
   any origin call them.

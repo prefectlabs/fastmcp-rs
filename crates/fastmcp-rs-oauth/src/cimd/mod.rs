@@ -31,12 +31,23 @@ pub use self::{
     redirect::CimdClient,
 };
 
+/// How long a failed fetch is remembered, in seconds, so that a URL that
+/// fails is not fetched again for every request.  Python remembers no
+/// failures.
+pub(crate) const FAILURE_TTL: u16 = 10;
+
+/// The longest client ID, in bytes, that the server looks up.  Anyone can
+/// name one without signing in, so a longer one is no client's, before
+/// anything stores or logs it.
+pub(crate) const MAX_CLIENT_ID: usize = 2048;
+
 /// Whether `client_id` is a client ID metadata document URL: `https`, with
 /// a host and a path other than `/`, as Python's `urlparse` splits it.  It
 /// is Python `FastMCP`'s `CIMDFetcher.is_cimd_client_id`, except that it
 /// also refuses what the draft says a client ID URL must not have, which
 /// Python accepts: a user or password, a fragment, and a `.` or `..` path
-/// segment.  A user in the URL would let
+/// segment.  It also refuses one over 2,048 bytes.  A user in the URL would
+/// let
 /// `https://bank.example@evil.example/c.json` show the bank's name on a
 /// consent page for a document that evil.example serves.
 ///
@@ -49,14 +60,15 @@ pub use self::{
 /// assert!(!is_cimd_client_id("3f1c9a52-7d1e-4c55-9a8e-0b6f2d7e8c11"));
 /// ```
 pub fn is_cimd_client_id(client_id: &str) -> bool {
-    python::urlparse(client_id).is_ok_and(|url| {
-        url.scheme == "https"
-            && !url.netloc.is_empty()
-            && !url.netloc.contains('@')
-            && !client_id.contains('#')
-            && !matches!(url.path.as_str(), "" | "/")
-            && !url.path.split('/').any(is_dot_segment)
-    })
+    client_id.len() <= MAX_CLIENT_ID
+        && python::urlparse(client_id).is_ok_and(|url| {
+            url.scheme == "https"
+                && !url.netloc.is_empty()
+                && !url.netloc.contains('@')
+                && !client_id.contains('#')
+                && !matches!(url.path.as_str(), "" | "/")
+                && !url.path.split('/').any(is_dot_segment)
+        })
 }
 
 /// Whether a path segment is `.` or `..`, written plainly or
@@ -92,6 +104,8 @@ mod tests {
     #[case::dot_dot("https://client.example.com/a/../c.json", false)]
     #[case::encoded_dot_dot("https://client.example.com/a/%2E%2e/c.json", false)]
     #[case::encoded_half("https://client.example.com/a/.%2e", false)]
+    #[case::longest(&format!("https://a.co/{}", "x".repeat(2035)), true)]
+    #[case::too_long(&format!("https://a.co/{}", "x".repeat(2036)), false)]
     #[case::dots_in_a_name("https://client.example.com/a/..c.json", true)]
     fn a_client_id_is_a_document_url_when_https_with_a_path(
         #[case] client_id: &str,

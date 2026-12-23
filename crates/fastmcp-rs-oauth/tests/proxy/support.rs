@@ -4,6 +4,8 @@
 
 use std::{
     collections::HashSet,
+    io,
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime},
 };
 
@@ -313,4 +315,35 @@ pub(crate) fn forge(claims: &Value) -> String {
         "{input}.{}",
         b64.encode(signer.try_sign(input.as_bytes()).unwrap())
     )
+}
+
+/// Collects what a subscriber writes.
+#[derive(Clone, Default)]
+struct Written(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for Written {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The warnings and errors logged while `run` ran.
+pub(crate) async fn warnings(run: impl Future<Output = ()>) -> String {
+    let written = Written::default();
+    let writer = written.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(move || writer.clone())
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+    run.await;
+    drop(guard);
+    let written = written.0.lock().unwrap().clone();
+    String::from_utf8(written).unwrap()
 }

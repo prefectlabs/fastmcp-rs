@@ -30,6 +30,9 @@ use crate::{
 
 const GRANT_TYPES: [&str; 3] = ["authorization_code", "refresh_token", JWT_BEARER_GRANT_TYPE];
 
+/// The endpoint's path, which its log lines name.
+const ROUTE: &str = "/token";
+
 /// The route of the token endpoint.
 pub(crate) fn token<P: OAuthProvider>(shared: Arc<Shared<P>>) -> MethodRouter {
     any(move |request: Request<Body>| {
@@ -85,7 +88,7 @@ fn answer(result: Result<TokenResponse, ProviderError>) -> Response {
             };
             error(status, code, error_description.as_deref())
         }
-        Err(other) => internal_error(&other),
+        Err(other) => internal_error(ROUTE, &other),
     }
 }
 
@@ -103,7 +106,7 @@ async fn handle<P: OAuthProvider>(shared: &Shared<P>, request: Request<Body>) ->
         Err(AuthFailure::Refused(message)) => {
             return refuse(TokenErrorCode::InvalidClient, message);
         }
-        Err(AuthFailure::Failed(failure)) => return internal_error(&failure),
+        Err(AuthFailure::Failed(failure)) => return super::failed(ROUTE, &failure),
     };
     let request = match TokenRequest::parse(&form) {
         Ok(request) => request,
@@ -244,7 +247,7 @@ async fn code_grant<P: OAuthProvider>(
         .await
     {
         Ok(code) => code,
-        Err(failure) => return internal_error(&failure),
+        Err(failure) => return internal_error(ROUTE, &failure),
     };
     // A code of another client is answered as if it did not exist.
     let Some(code) = code.filter(|code| code.client_id == request.client_id) else {
@@ -291,7 +294,7 @@ async fn refresh_grant<P: OAuthProvider>(
         .await
     {
         Ok(token) => token,
-        Err(failure) => return internal_error(&failure),
+        Err(failure) => return internal_error(ROUTE, &failure),
     };
     let Some(token) = token.filter(|token| token.client_id == request.client_id) else {
         return refuse(TokenErrorCode::InvalidGrant, "refresh token does not exist");

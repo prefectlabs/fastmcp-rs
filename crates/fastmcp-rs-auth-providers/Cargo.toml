@@ -30,6 +30,7 @@ fastmcp-rs-auth.workspace = true
 fastmcp-rs-oauth.workspace = true
 
 [dev-dependencies]
+tracing-subscriber.workspace = true
 fastmcp-rs-auth = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 rstest.workspace = true

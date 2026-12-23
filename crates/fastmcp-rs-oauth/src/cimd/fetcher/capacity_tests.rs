@@ -7,6 +7,7 @@ use std::{sync::Arc, time::Duration};
 use fastmcp_auth::ssrf;
 use rstest::rstest;
 use serde_json::json;
+use tokio::sync::Semaphore;
 
 use super::{
     DocumentFetcher, FetchError, Slot,
@@ -57,7 +58,7 @@ async fn a_stale_document_is_served_when_its_refresh_fails(
     let refreshed = client_name(&fetcher).await;
     let again = client_name(&fetcher).await;
 
-    // A failure is not retried for 30 seconds; a refusal is retried at once.
+    // A failure is not retried for 10 seconds; a refusal is retried at once.
     assert_eq!(
         (refreshed, again, transport.requests().len()),
         (
@@ -69,7 +70,7 @@ async fn a_stale_document_is_served_when_its_refresh_fails(
 }
 
 #[tokio::test]
-async fn a_stale_document_is_fetched_again_thirty_seconds_after_a_failure() {
+async fn a_stale_document_is_fetched_again_ten_seconds_after_a_failure() {
     let (fetcher, transport, clock) = fetcher();
     transport.serve(URL, minute_long(URL));
     transport.serve(URL, Reply::Fail(ssrf::Error::Fetch("down".to_owned())));
@@ -77,7 +78,7 @@ async fn a_stale_document_is_fetched_again_thirty_seconds_after_a_failure() {
     client_name(&fetcher).await.unwrap();
     clock.advance(61.0);
     client_name(&fetcher).await.unwrap();
-    clock.advance(30.0);
+    clock.advance(10.0);
 
     let renamed = client_name(&fetcher).await;
 
@@ -126,18 +127,18 @@ async fn a_refusal_for_capacity_is_not_remembered_as_a_failure() {
     assert_eq!(
         (refused, cached, retried),
         (
-            Err(FetchError::new("busy")),
+            Err(FetchError::temporary("busy")),
             false,
             Ok(Some("Example".to_owned()))
         )
     );
 }
 
-#[tokio::test(flavor = "current_thread")]
+#[tokio::test(start_paused = true)]
 async fn a_cached_document_is_served_stale_when_every_fetch_is_taken() {
     let (fetcher, transport, clock) = fetcher_with(Limits {
         max_fetches: 1,
-        reserved_for_cached: 0,
+        max_refreshes: 0,
         ..Limits::default()
     });
     let fetcher = Arc::new(fetcher);
@@ -160,11 +161,11 @@ async fn a_cached_document_is_served_stale_when_every_fetch_is_taken() {
     );
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn reserved_fetches_go_only_to_refreshes_of_cached_documents() {
+#[tokio::test(start_paused = true)]
+async fn refreshes_of_cached_documents_have_places_of_their_own() {
     let (fetcher, transport, clock) = fetcher_with(Limits {
-        max_fetches: 2,
-        reserved_for_cached: 1,
+        max_fetches: 1,
+        max_refreshes: 1,
         ..Limits::default()
     });
     let fetcher = Arc::new(fetcher);
@@ -190,15 +191,15 @@ async fn reserved_fetches_go_only_to_refreshes_of_cached_documents() {
     assert_eq!(
         (new, refreshed),
         (
-            Err(FetchError::new(
-                "Too many new CIMD documents are being fetched at once"
+            Err(FetchError::temporary(
+                "Too many CIMD documents are being fetched at once"
             )),
             Ok(Some("Refreshed".to_owned()))
         )
     );
 }
 
-#[tokio::test(flavor = "current_thread")]
+#[tokio::test(start_paused = true)]
 async fn one_registrable_domain_gets_only_its_share_of_fetches() {
     let (fetcher, transport, _) = fetcher_with(Limits {
         per_domain: 2,
@@ -220,10 +221,132 @@ async fn one_registrable_domain_gets_only_its_share_of_fetches() {
     assert_eq!(
         (third, elsewhere),
         (
-            Err(FetchError::new(
+            Err(FetchError::temporary(
                 "Too many CIMD documents from example.org are being fetched at once"
             )),
             Ok(Some("Example".to_owned()))
         )
     );
+}
+
+/// Four slow documents at a client's own domain hold its share of places
+/// for a moment only.
+#[tokio::test(start_paused = true)]
+async fn a_request_waits_briefly_for_a_place() {
+    let (fetcher, transport, _) = fetcher_with(Limits {
+        per_domain: 1,
+        ..Limits::default()
+    });
+    let fetcher = Arc::new(fetcher);
+    let slow = "https://client.example.com/slow.json";
+    let gate = Arc::new(Semaphore::new(0));
+    transport.serve(slow, Reply::Held(gate.clone(), Box::new(minute_long(slow))));
+    transport.serve(URL, minute_long(URL));
+    let held = tokio::spawn({
+        let fetcher = fetcher.clone();
+        async move { fetcher.fetch(slow).await }
+    });
+    transport.received(1).await;
+
+    let (found, ()) = tokio::join!(client_name(&fetcher), async {
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        gate.add_permits(1);
+    });
+
+    assert_eq!(found, Ok(Some("Example".to_owned())));
+    held.await.unwrap().unwrap();
+}
+
+/// A `no-cache` document has no copy to serve stale, so its refresh must
+/// find a place.
+#[tokio::test(start_paused = true)]
+async fn a_refresh_has_a_place_when_new_documents_hold_its_domains_share() {
+    let (fetcher, transport, _) = fetcher_with(Limits {
+        per_domain: 1,
+        ..Limits::default()
+    });
+    let fetcher = Arc::new(fetcher);
+    let reply = Reply::json(&document(), &[("cache-control", "no-cache")]);
+    transport.serve(URL, reply);
+    client_name(&fetcher).await.unwrap();
+    let slow = ["https://client.example.com/slow.json"];
+    hold(&fetcher, &transport, &slow, 2).await;
+
+    let refreshed = client_name(&fetcher).await;
+
+    assert_eq!(refreshed, Ok(Some("Example".to_owned())));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_host_that_hangs_does_not_delay_the_stale_document() {
+    let (fetcher, transport, clock) = fetcher();
+    transport.serve(URL, minute_long(URL));
+    transport.serve(URL, Reply::Hang);
+    client_name(&fetcher).await.unwrap();
+    clock.advance(61.0);
+    let started = tokio::time::Instant::now();
+
+    let first = client_name(&fetcher).await;
+    let waited = started.elapsed();
+    let next = client_name(&fetcher).await;
+
+    let served = Ok(Some("Example".to_owned()));
+    assert_eq!((first, next), (served.clone(), served));
+    assert_eq!(
+        (waited, started.elapsed()),
+        (Duration::from_secs(2), waited)
+    );
+}
+
+#[tokio::test]
+async fn a_document_whose_host_became_unsafe_is_not_served_stale() {
+    let (fetcher, transport, clock) = fetcher();
+    transport.serve(URL, minute_long(URL));
+    let unsafe_host = ssrf::Error::Unsafe("blocked".to_owned());
+    transport.serve(URL, Reply::Fail(unsafe_host));
+    client_name(&fetcher).await.unwrap();
+    clock.advance(61.0);
+
+    assert_eq!(client_name(&fetcher).await, Err(FetchError::new("blocked")));
+}
+
+/// Every throwaway document has a domain of its own, and the site in use
+/// has two documents.
+#[tokio::test]
+async fn throwaway_documents_do_not_evict_one_in_use() {
+    let (fetcher, transport, _) = fetcher();
+    let other = "https://client.example.com/other.json";
+    transport.serve(URL, minute_long(URL));
+    transport.serve(other, minute_long(other));
+    fetcher.fetch(other).await.unwrap();
+    for i in 0..1100 {
+        client_name(&fetcher).await.unwrap();
+        let url = format!("https://d{i}.com/c.json");
+        transport.serve(&url, minute_long(&url));
+        fetcher.fetch(&url).await.unwrap();
+    }
+
+    let requests = transport.requests();
+    assert_eq!(requests.iter().filter(|r| r.url == URL).count(), 1);
+}
+
+/// A domain's other documents take its share of the cache meanwhile.
+#[tokio::test(start_paused = true)]
+async fn a_document_evicted_while_its_refresh_hangs_is_still_served() {
+    let (fetcher, transport, clock) = fetcher();
+    transport.serve(URL, minute_long(URL));
+    transport.serve(URL, Reply::Hang);
+    client_name(&fetcher).await.unwrap();
+    clock.advance(61.0);
+
+    let (served, ()) = tokio::join!(client_name(&fetcher), async {
+        for i in 0..70 {
+            let other = format!("https://client.example.com/{i}.json");
+            transport.serve(&other, minute_long(&other));
+            fetcher.fetch(&other).await.unwrap();
+        }
+    });
+
+    assert_eq!(served, Ok(Some("Example".to_owned())));
+    assert!(fetcher.cached(URL).is_none());
 }

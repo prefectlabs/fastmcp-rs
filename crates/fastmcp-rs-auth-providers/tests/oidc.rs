@@ -1,5 +1,10 @@
 //! Named proxies against the recorded provider documents and a local key set.
 
+use std::{
+    io,
+    sync::{Arc, Mutex},
+};
+
 use axum::{Router, routing::get};
 use fastmcp::{
     auth::{AuthProvider, DynAuthProvider},
@@ -205,4 +210,67 @@ async fn a_profile_surfaces_discovery_errors() {
         .discover("app", "https://mcp.example.com")
         .await;
     assert!(result.is_err());
+}
+
+/// Collects what a subscriber writes.
+#[derive(Clone, Default)]
+struct Written(Arc<Mutex<Vec<u8>>>);
+
+#[expect(clippy::unwrap_used, reason = "a poisoned lock must fail the test")]
+impl io::Write for Written {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The warnings logged while `run` ran.
+#[expect(
+    clippy::unwrap_used,
+    reason = "logs that cannot be read must fail the test"
+)]
+async fn warnings(run: impl Future<Output = ()>) -> String {
+    let written = Written::default();
+    let writer = written.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(move || writer.clone())
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+    run.await;
+    drop(guard);
+    let written = written.0.lock().unwrap().clone();
+    String::from_utf8(written).unwrap()
+}
+
+// Cognito's access tokens carry no audience, and the proxy checks their
+// client_id, so advice to set an audience would be wrong.
+#[rstest]
+#[case::cognito(AWS, |url: &str| OidcProvider::aws_cognito_at(url), false)]
+#[case::oracle_without_an_audience(OCI, |url: &str| OidcProvider::oci(url, None), true)]
+#[case::oracle_with_one(OCI, |url: &str| OidcProvider::oci(url, Some("notes")), false)]
+#[tokio::test]
+async fn only_a_proxy_that_accepts_tokens_for_any_audience_warns(
+    #[case] fixture: &str,
+    #[case] profile: fn(&str) -> OidcProvider,
+    #[case] warns: bool,
+) {
+    let idp = Discovery::start(fixture).await;
+
+    let warned = warnings(async {
+        let proxy = profile(&idp.url).discover("app", "https://mcp.example.com");
+        drop(proxy.await.unwrap());
+    })
+    .await;
+
+    assert_eq!(
+        warned.matches("WARN").count(),
+        usize::from(warns),
+        "{warned}"
+    );
 }

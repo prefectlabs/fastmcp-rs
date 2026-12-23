@@ -233,3 +233,26 @@ async fn a_resolved_client_authenticates_with_its_inline_key() {
         (Ok(()), Err("Invalid JWT assertion".to_owned()))
     );
 }
+
+/// Anyone can make a fetch fail, with a client ID of their choice.
+#[tokio::test(flavor = "current_thread")]
+async fn failed_fetches_are_warned_about_ten_times_a_minute() {
+    let (logs, _guard) = Logs::capture();
+    let transport = Arc::new(FakeTransport::default());
+    let clock = ManualClock::at(1000.0);
+    let manager = CimdClientManager::builder()
+        .transport(transport.clone())
+        .clock(clock.clock())
+        .build();
+    for i in 0..13 {
+        let url = format!("https://client.example.com/{i}/{}", "x".repeat(1500));
+        transport.serve(&url, Reply::Fail(ssrf::Error::Fetch("gone".to_owned())));
+        assert_eq!(manager.get_client(&url).await, None);
+        clock.advance(5.0);
+    }
+
+    let warnings = logs.warnings();
+    assert_eq!(warnings.len(), 11, "{warnings:?}");
+    assert!(warnings.iter().all(|text| text.len() < 400), "{warnings:?}");
+    assert!(warnings[10].contains("suppressed=2"), "{warnings:?}");
+}

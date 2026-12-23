@@ -12,11 +12,24 @@ use serde_json::Value;
 use super::{
     Core, failed, hooks::guard, identity_assertion::ID_JAG_GRANT, records::UpstreamTokenSet,
 };
-use crate::{ProviderError, TokenError, TokenErrorCode, tokens::ACCESS};
+use crate::{ProviderError, TokenError, TokenErrorCode, tokens::ACCESS, upstream::UpstreamError};
 
 /// Python's warning for a grant without the ID token the proxy verifies.
 const NO_ID_TOKEN: &str =
     "verify_id_token is enabled but no id_token found in upstream token response";
+
+/// Whether the upstream provider answered and refused, as it does once a
+/// grant has ended.  Any other failure of a refresh, such as a provider that
+/// cannot be reached, is one to look into.
+fn refused(failure: &ProviderError) -> bool {
+    match failure {
+        ProviderError::Failed(cause) => matches!(
+            cause.downcast_ref::<UpstreamError>(),
+            Some(UpstreamError::OAuth { .. })
+        ),
+        _ => true,
+    }
+}
 
 /// What verifying a grant's upstream token found.
 type Verified = Result<Option<AccessToken>, ProviderError>;
@@ -160,7 +173,11 @@ impl Core {
             Err(Refresh::Verify(error)) => return Err(error),
             Err(Refresh::Failed(failure)) => failure,
         };
-        tracing::debug!(error = %failure, "Transparent upstream refresh failed");
+        if refused(&failure) {
+            tracing::debug!(error = %failure, "the upstream provider refused a refresh");
+        } else {
+            tracing::warn!(error = %failure, "refreshing the upstream tokens failed");
+        }
         let reloaded = self
             .records
             .upstream_tokens

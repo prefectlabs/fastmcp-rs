@@ -23,11 +23,17 @@ pub(crate) use self::{
     authorize::authorize, metadata::metadata, register::register, revoke::revoke, token::token,
 };
 
-/// The largest request body an endpoint reads, the MCP SDK's
-/// `DEFAULT_MAX_REQUEST_BODY_SIZE`.  A form or a registration is a few
-/// kilobytes; the limit keeps a client from making the server hold an
-/// unbounded body in memory.
-pub(crate) const MAX_BODY: usize = 4 * 1024 * 1024;
+/// The largest request body an endpoint reads.  Every endpoint answers
+/// requests that carry no credentials, or reads the body to find them, so
+/// anyone can make the server hold this much for each connection.  The MCP
+/// SDK's `DEFAULT_MAX_REQUEST_BODY_SIZE` is 4 MiB.
+///
+/// 64 KiB leaves room for all that a client sends: a registration, whose
+/// metadata is a few hundred bytes, or a few kilobytes with a key set; a
+/// token request, whose largest members are a client assertion and an
+/// ID-JAG, each a JWT of a few kilobytes; and the authorization,
+/// revocation, and consent forms.
+const MAX_BODY: usize = 64 * 1024;
 
 /// Answers with Starlette's 405 when `method` is not one of `allowed`,
 /// which a route lists sorted, as Starlette writes its `Allow` header.
@@ -43,20 +49,11 @@ pub(crate) fn method_not_allowed(method: &Method, allowed: &[&str]) -> Option<Re
     Some(response)
 }
 
-/// Reads a request body of at most [`MAX_BODY`] bytes, and at most the
-/// server's limit, or answers 413 as the SDK's `RequestBodyLimitMiddleware`
-/// does.
-pub(crate) async fn read_body(request: Request<Body>) -> Result<(HeaderMap, Vec<u8>), Response> {
-    read_body_up_to(request, MAX_BODY).await
-}
-
 /// The request's headers and body, or 413 when the body is longer than
-/// `limit` bytes or than the limit of an axum `DefaultBodyLimit` layer,
-/// which the `FastMCP` server sets to its `max_request_body_bytes`.
-pub(crate) async fn read_body_up_to(
-    request: Request<Body>,
-    limit: usize,
-) -> Result<(HeaderMap, Vec<u8>), Response> {
+/// [`MAX_BODY`] or than the limit of an axum `DefaultBodyLimit` layer, which
+/// the `FastMCP` server sets to its `max_request_body_bytes`, or 408 when it
+/// took longer to arrive than the server's `request_body_timeout`.
+pub(crate) async fn read_body(request: Request<Body>) -> Result<(HeaderMap, Vec<u8>), Response> {
     let (parts, body) = request.into_parts();
     let declared = parts
         .headers
@@ -64,18 +61,30 @@ pub(crate) async fn read_body_up_to(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse::<u64>().ok());
     let too_large = || plain_text(StatusCode::PAYLOAD_TOO_LARGE, "Request body too large");
-    if declared.is_some_and(|size| size > limit as u64) {
+    if declared.is_some_and(|size| size > MAX_BODY as u64) {
         return Err(too_large());
     }
     let headers = parts.headers.clone();
     // The `Bytes` extractor reads the layer's limit from the request, and
     // the body it reads stops at this endpoint's own.
-    let body = Body::new(http_body_util::Limited::new(body, limit));
+    let body = Body::new(http_body_util::Limited::new(body, MAX_BODY));
     let request = Request::from_parts(parts, body);
     match axum::body::Bytes::from_request(request, &()).await {
         Ok(bytes) => Ok((headers, bytes.to_vec())),
+        Err(error) if timed_out(&error) => {
+            let late = "Request body took too long to arrive";
+            Err(plain_text(StatusCode::REQUEST_TIMEOUT, late))
+        }
         Err(_) => Err(too_large()),
     }
+}
+
+/// Whether `error` comes from the server's `request_body_timeout`, which
+/// fails a read with [`std::io::ErrorKind::TimedOut`].
+fn timed_out(error: &(dyn std::error::Error + 'static)) -> bool {
+    std::iter::successors(Some(error), |error| error.source())
+        .filter_map(|error| error.downcast_ref::<std::io::Error>())
+        .any(|error| error.kind() == std::io::ErrorKind::TimedOut)
 }
 
 pub(crate) fn plain_text(status: StatusCode, text: &str) -> Response {
@@ -130,10 +139,29 @@ pub(crate) fn error_body(error: &str, error_description: Option<&str>) -> String
     error_body_with_state(error, error_description, None)
 }
 
+/// The answer to a request that `error` stopped.
+pub(crate) fn failed(route: &str, error: &crate::ProviderError) -> Response {
+    if let crate::ProviderError::Unavailable = error {
+        return unavailable();
+    }
+    internal_error(route, error)
+}
+
+/// The answer to a client whose metadata document cannot be fetched now,
+/// which is logged where the fetch failed.
+pub(crate) fn unavailable() -> Response {
+    let description = "The client's metadata document cannot be fetched now, try again later";
+    let body = error_body("temporarily_unavailable", Some(description));
+    let mut response = json(StatusCode::SERVICE_UNAVAILABLE, body, &[]);
+    let wait = crate::cimd::FAILURE_TTL.into();
+    response.headers_mut().insert(header::RETRY_AFTER, wait);
+    response
+}
+
 /// The 500 that Starlette sends for an exception, without its text: a
 /// provider's failure can name its store or its upstream, which the client
-/// must not see.  The error is logged instead.
-pub(crate) fn internal_error(error: &dyn std::fmt::Display) -> Response {
-    tracing::error!(%error, "the OAuth provider failed");
+/// must not see.  The error is logged instead, with the endpoint `route`.
+pub(crate) fn internal_error(route: &str, error: &dyn std::fmt::Display) -> Response {
+    tracing::error!(route, %error, "the OAuth provider failed");
     plain_text(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error")
 }

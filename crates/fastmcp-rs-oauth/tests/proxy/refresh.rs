@@ -4,10 +4,14 @@
 use std::time::Duration;
 
 use axum::http::StatusCode;
-use fastmcp::store::Store as _;
+use fastmcp::{
+    protocol::JsonObject,
+    store::{Store as _, Ttl},
+};
+use rstest::rstest;
 
 use crate::{
-    support::{Env, Proxy, claims_of},
+    support::{Env, Proxy, claims_of, warnings},
     upstream::{OnRefresh, SUBJECT},
 };
 
@@ -149,12 +153,7 @@ async fn a_refresh_without_an_upstream_refresh_token_is_refused() {
         .unwrap();
     set.insert("refresh_token".into(), serde_json::Value::Null);
     env.store
-        .put(
-            "mcp-upstream-tokens",
-            &grant,
-            set,
-            fastmcp::store::Ttl::Never,
-        )
+        .put("mcp-upstream-tokens", &grant, set, Ttl::Never)
         .await
         .unwrap();
 
@@ -326,12 +325,9 @@ async fn a_token_whose_grant_was_revoked_during_a_refresh_is_refused() {
         .as_object()
         .unwrap()
         .clone();
-    let ended = env.store.put(
-        "mcp-ended-grants",
-        &grant,
-        marker,
-        fastmcp::store::Ttl::Never,
-    );
+    let ended = env
+        .store
+        .put("mcp-ended-grants", &grant, marker, Ttl::Never);
     ended.await.unwrap();
 
     let answer = proxy
@@ -494,4 +490,61 @@ async fn a_grant_ended_while_a_request_refreshes_it_refuses_the_token() {
         .script(|s| s.on_refresh = Some((store, OnRefresh::EndGrant(grant))));
 
     assert_eq!(proxy.verify(&access).await, "refused");
+}
+
+/// A provider that is down needs someone's attention.  One that refuses a
+/// refresh token has ended a grant, as providers do every day.
+#[rstest]
+#[case::unavailable(503, "down", true)]
+#[case::not_a_token_response(200, "<html>", true)]
+#[case::refused(400, r#"{"error": "invalid_grant"}"#, false)]
+#[case::refused_without_an_error(403, "no", false)]
+#[tokio::test]
+async fn only_an_upstream_that_fails_to_refresh_is_a_warning(
+    #[case] status: u16,
+    #[case] body: &str,
+    #[case] warns: bool,
+) {
+    let env = Env::start().await;
+    let proxy = long_lived(&env);
+    let (_, tokens) = proxy.login().await;
+    env.clock.advance(Duration::from_secs(3601));
+    env.upstream
+        .script(|s| s.refresh_answer = Some((status, body.to_owned())));
+
+    let logged = warnings(async {
+        proxy.verify(&tokens.text("access_token")).await;
+    })
+    .await;
+
+    assert_eq!(
+        logged.contains("WARN") && logged.contains("refreshing the upstream tokens failed"),
+        warns,
+        "{logged}"
+    );
+}
+
+/// An authorization code is its record's key, which the store's error
+/// names.
+#[tokio::test]
+async fn a_code_whose_record_cannot_be_read_is_not_logged() {
+    let env = Env::start().await;
+    let proxy = env.serve(env.builder());
+    let client_id = proxy.register().await;
+    let put = env.store.put(
+        "mcp-authorization-codes",
+        "s3cret-code",
+        JsonObject::new(),
+        Ttl::Never,
+    );
+    put.await.unwrap();
+
+    let logged = warnings(async {
+        let answer = proxy.exchange(&client_id, "s3cret-code").await;
+        assert_eq!(answer.status, StatusCode::INTERNAL_SERVER_ERROR);
+    })
+    .await;
+
+    assert_eq!(logged.matches("ERROR").count(), 1, "{logged}");
+    assert!(!logged.contains("s3cret-code"), "{logged}");
 }

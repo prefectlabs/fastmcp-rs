@@ -20,7 +20,9 @@ use sha2::{Digest as _, Sha256};
 
 use self::key_sets::Family;
 pub(super) use self::key_sets::KeySets;
-use super::{CimdDocument, clock::Clock, jwk::public_key_pem};
+use super::{
+    CimdDocument, clock::Clock, fetcher::shortened, jwk::public_key_pem, limits::Warnings,
+};
 
 /// The signing algorithms an assertion may use: the RSA and EC families,
 /// whose public keys a client can publish.  Python also accepts ES512,
@@ -65,15 +67,17 @@ pub(super) struct AssertionValidator {
     key_sets: KeySets,
     max_jtis_per_client: usize,
     store: AnyStore,
+    warnings: Warnings,
     state: Mutex<State>,
 }
 
 #[derive(Debug)]
 struct State {
     /// For each client, when each of its remembered assertions may be
-    /// forgotten, by a digest of the client and the `jti`, so that a long
-    /// `jti` costs no more memory than a short one.
-    jtis: HashMap<String, HashMap<[u8; 32], f64>>,
+    /// forgotten, by a digest of the client and the `jti`.  The client is a
+    /// digest too, so that a long name or `jti` costs no more memory than a
+    /// short one.
+    jtis: HashMap<[u8; 32], HashMap<[u8; 32], f64>>,
     last_cleanup: f64,
 }
 
@@ -90,6 +94,7 @@ impl AssertionValidator {
             key_sets,
             max_jtis_per_client,
             store,
+            warnings: Warnings::default(),
             state: Mutex::new(State {
                 jtis: HashMap::new(),
                 last_cleanup,
@@ -209,7 +214,7 @@ impl AssertionValidator {
                 // again once the store answers.
                 self.lock()
                     .jtis
-                    .entry(client_id.to_owned())
+                    .entry(Sha256::digest(client_id).into())
                     .or_default()
                     .remove(&key);
                 tracing::warn!(client_id, %error, "the store of CIMD assertion jtis failed");
@@ -227,7 +232,10 @@ impl AssertionValidator {
         now: f64,
     ) -> Result<(), String> {
         let mut state = self.lock();
-        let jtis = state.jtis.entry(client_id.to_owned()).or_default();
+        let jtis = state
+            .jtis
+            .entry(Sha256::digest(client_id).into())
+            .or_default();
         if jtis.get(&key).is_some_and(|until| *until > now) {
             return Err(format!("Assertion replay detected: jti {jti} already used"));
         }
@@ -235,11 +243,16 @@ impl AssertionValidator {
         if jtis.len() >= self.max_jtis_per_client {
             jtis.retain(|_, until| *until >= now);
             if jtis.len() >= self.max_jtis_per_client {
-                tracing::warn!(
-                    client_id,
-                    max = self.max_jtis_per_client,
-                    "a CIMD client has too many live assertions, possible attack"
-                );
+                let client_id = &*shortened(client_id);
+                let max = self.max_jtis_per_client;
+                self.warnings.log(now, |suppressed| {
+                    tracing::warn!(
+                        client_id,
+                        max,
+                        suppressed,
+                        "a CIMD client has too many live assertions, possible attack"
+                    );
+                });
                 return Err("Server overloaded, please retry".to_owned());
             }
         }
@@ -325,7 +338,7 @@ fn inline_key(jwks: &Map<String, Value>, header: &Map<String, Value>) -> Result<
     let key = match (named, keys) {
         (Some(key), _) => key,
         (None, [only]) => {
-            tracing::warn!("No matching kid in JWKS, using single available key");
+            tracing::debug!("No matching kid in JWKS, using single available key");
             only
         }
         (None, _) => {

@@ -457,7 +457,10 @@ impl ConsentHandler<'_> {
         let put = csrf.put(&key, &record, Ttl::After(STATE_EXPIRY));
         put.await.map_err(|error| failed(&error))?;
         let client = self.server.client(&transaction.client_id).await;
-        let client = client.map_err(|error| failed(&error))?;
+        let client = client.map_err(|error| match error {
+            crate::ProviderError::Unavailable => crate::handlers::unavailable(),
+            error => failed(&error),
+        })?;
         let page = consent_page(&settings.page, transaction, client.as_ref(), &csrf_token);
         let mut response = secure_page(StatusCode::OK, page);
         let name = settings.state_cookie(&csrf_token);
@@ -684,7 +687,7 @@ pub(crate) fn with_cookies(mut response: Response, cookies: Vec<HeaderValue>) ->
 /// The answer to a failure on the consent page, which is logged and not
 /// shown.
 fn failed(error: &dyn std::fmt::Display) -> Response {
-    tracing::error!(%error, "Error in consent handler");
+    tracing::error!(route = CONSENT_PATH, %error, "Error in consent handler");
     consent_error(
         StatusCode::INTERNAL_SERVER_ERROR,
         "Internal server error. Please try again.",

@@ -9,11 +9,11 @@ use super::{
     CimdClient,
     assertion::{AssertionValidator, KeySets, MAX_JTIS_PER_CLIENT},
     clock::Clock,
-    fetcher::{DocumentFetcher, Transport},
+    fetcher::{DocumentFetcher, Transport, shortened},
     is_cimd_client_id,
-    limits::{AddressLimits, FETCHES_PER_ADDRESS, Limits},
+    limits::{AddressLimits, FETCHES_PER_ADDRESS, Limits, Warnings},
 };
-use crate::{ClientInfo, JWT_BEARER_GRANT_TYPE};
+use crate::{ClientInfo, JWT_BEARER_GRANT_TYPE, ProviderError};
 
 /// The largest document body, in bytes, that a fetch reads.  It also
 /// bounds an inline `jwks`.
@@ -33,15 +33,18 @@ const MAX_KEY_SET_SIZE: usize = 64 << 10;
 /// their responses' `Cache-Control`, `Expires`, `ETag`, and
 /// `Last-Modified`, for at most an hour and for an hour when they set no
 /// lifetime, 1,000 at most.  Concurrent requests for one document share
-/// one fetch, which runs in a task of its own.  At most 128 run at once,
-/// 32 of them kept for refreshes of cached documents, at most 4 against
-/// one registrable domain (`example.com` for `a.example.com`), and at most
-/// 32 against one address, all counted together with the key set fetches
-/// below.  A
-/// request past those limits, or for a document whose fetch failed in the
-/// last 30 seconds, resolves no client, unless the document is cached: a
-/// stale document is served when its refresh is refused or fails, for up
-/// to an hour past its freshness unless its response said `no-cache`.
+/// one fetch, which runs in a task of its own.  At most 128 fetches of new
+/// documents and of the key sets below run at once, and 4 against one
+/// registrable domain (`example.com` for `a.example.com`).  Refreshes of
+/// cached documents have 64 places of their own, 4 for each domain, and at
+/// most 32 fetches of any kind run against one address.  A fetch waits up
+/// to 5 seconds for a place.  A failed fetch is not tried again for 10
+/// seconds.
+///
+/// A stale document is served when its refresh is refused, fails, or takes
+/// over 2 seconds, for up to an hour past its freshness, unless its response
+/// said `no-cache` or its host now has an address that is refused.  A
+/// client whose document cannot be fetched now is told to try again.
 /// When the cache is full, a document that can no longer be served makes
 /// room first, and otherwise the one used least recently.
 ///
@@ -81,6 +84,8 @@ struct Inner {
     patterns: Option<Vec<String>>,
     fetcher: DocumentFetcher,
     assertions: AssertionValidator,
+    clock: Clock,
+    warnings: Warnings,
 }
 
 /// Configures a [`CimdClientManager`]; [`CimdClientManager::builder`]
@@ -262,6 +267,7 @@ impl CimdClientManagerBuilder {
         let store = self
             .store
             .unwrap_or_else(|| AnyStore::new(MemoryStore::new()));
+        let clock = self.clock.clone();
         let assertions = AssertionValidator::new(self.clock, key_sets, self.max_jtis, store);
         let inner = Inner {
             enabled: self.enabled,
@@ -269,6 +275,8 @@ impl CimdClientManagerBuilder {
             patterns: self.patterns,
             fetcher,
             assertions,
+            clock,
+            warnings: Warnings::default(),
         };
         CimdClientManager {
             inner: Arc::new(inner),
@@ -353,16 +361,38 @@ impl CimdClientManager {
     /// URL, or the document cannot be fetched or is not valid.  Python's
     /// `CIMDClientManager.get_client`.
     pub async fn get_client(&self, client_id: &str) -> Option<ClientInfo> {
+        self.resolve(client_id).await.ok().flatten()
+    }
+
+    /// The client as [`get_client`](Self::get_client) builds it, or
+    /// [`ProviderError::Unavailable`] when its document could not be asked
+    /// for, so that the client may try again and does not take its ID for
+    /// refused.
+    pub(crate) async fn resolve(
+        &self,
+        client_id: &str,
+    ) -> Result<Option<ClientInfo>, ProviderError> {
         if !self.is_cimd_client_id(client_id) {
-            return None;
+            return Ok(None);
         }
-        let doc = match self.inner.fetcher.fetch(client_id).await {
-            Ok(doc) => doc,
-            Err(error) => {
-                tracing::warn!(client_id, %error, "CIMD fetch failed");
-                return None;
-            }
-        };
+        let doc =
+            match self.inner.fetcher.fetch(client_id).await {
+                Ok(doc) => doc,
+                Err(error) => {
+                    let shown = &*shortened(client_id);
+                    let logged = self.inner.warnings.log(self.inner.clock.now(), |suppressed| {
+                    tracing::warn!(client_id = shown, %error, suppressed, "CIMD fetch failed");
+                });
+                    if !logged {
+                        tracing::debug!(client_id = shown, %error, "CIMD fetch failed");
+                    }
+                    return if error.is_temporary() {
+                        Err(ProviderError::Unavailable)
+                    } else {
+                        Ok(None)
+                    };
+                }
+            };
         let scope = match doc.scope.as_deref().filter(|scope| !scope.is_empty()) {
             Some(scope) => self.restrict_scope(Some(scope)),
             None => Some(self.inner.default_scope.clone()),
@@ -381,7 +411,7 @@ impl CimdClientManager {
         client.scope = scope;
         client.token_endpoint_auth_method = Some(doc.token_endpoint_auth_method.clone());
         client.cimd = Some(CimdClient::new((*doc).clone(), self.inner.patterns.clone()));
-        Some(client)
+        Ok(Some(client))
     }
 
     /// Checks the RFC 7523 `private_key_jwt` assertion of `client`, a

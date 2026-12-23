@@ -12,7 +12,7 @@ use std::{
 use axum::{
     Router,
     body::Body,
-    http::{Request, StatusCode},
+    http::{HeaderValue, Request, StatusCode},
 };
 use base64::Engine as _;
 use fastmcp::auth::AuthProvider as _;
@@ -108,6 +108,7 @@ fn router(server: &AuthorizationServer<InMemoryOAuthProvider>) -> Router {
 
 struct Answer {
     status: StatusCode,
+    retry_after: Option<HeaderValue>,
     location: String,
     body: Value,
 }
@@ -124,11 +125,13 @@ async fn send(router: &Router, method: &str, target: &str, form: &[(&str, &str)]
         .unwrap();
     let response = router.clone().oneshot(request).await.unwrap();
     let status = response.status();
+    let retry_after = response.headers().get("retry-after").cloned();
     let location = response.headers().get("location");
     let location = location.map_or("", |l| l.to_str().unwrap()).to_owned();
     let body = response.into_body().collect().await.unwrap().to_bytes();
     Answer {
         status,
+        retry_after,
         location,
         body: serde_json::from_slice(&body).unwrap_or(Value::Null),
     }
@@ -596,7 +599,7 @@ async fn serving_pattern(pattern: &str) -> AuthorizationServer<InMemoryOAuthProv
 #[tokio::test]
 async fn a_redirect_uri_over_the_length_limit_is_refused_before_matching() {
     let server = serving_pattern(&format!("https://evil.example/*{}b", "a".repeat(1900))).await;
-    let uri = format!("https://evil.example/{}", "a".repeat(100_000));
+    let uri = format!("https://evil.example/{}", "a".repeat(50_000));
 
     let form = [
         ("response_type", "code"),
@@ -653,4 +656,53 @@ async fn a_servers_document_patterns_apply_to_document_clients(
     let answer = authorize(&router(&server), PUBLIC_URL, "read", REDIRECT).await;
 
     assert_eq!(answer.status, expected);
+}
+
+/// 401 would tell the client that its ID was refused.
+#[tokio::test]
+async fn a_client_whose_document_cannot_be_fetched_now_is_told_to_try_again() {
+    let transport = Arc::new(FakeTransport::default());
+    let down = fastmcp_auth::ssrf::Error::Unavailable("no such host".to_owned());
+    transport.serve(URL, Reply::Fail(down));
+    let manager = CimdClientManager::builder().transport(transport).build();
+    let router = router(&server(Some(manager)).await);
+
+    let client = [("client_id", URL)];
+    let token = send(&router, "POST", "/token", &exchange("code", &client)).await;
+    let authorize = authorize(&router, URL, "read", REDIRECT).await;
+
+    assert_eq!(
+        (token.status, authorize.status),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::SERVICE_UNAVAILABLE
+        )
+    );
+    assert_eq!(token.body["error"], "temporarily_unavailable");
+    assert_eq!(token.retry_after.unwrap(), "10");
+}
+
+/// Anyone may name a client, so a long name must not get as far as a store
+/// or a log.
+#[tokio::test]
+async fn a_client_id_over_the_length_limit_is_no_clients() {
+    let transport = Arc::new(FakeTransport::default());
+    let manager = CimdClientManager::builder()
+        .transport(transport.clone())
+        .build();
+    let router = router(&server(Some(manager)).await);
+    let long = format!("https://client.example.com/{}", "x".repeat(60_000));
+
+    let refused = send(
+        &router,
+        "POST",
+        "/token",
+        &exchange("code", &[("client_id", &long)]),
+    )
+    .await;
+
+    assert_eq!(
+        (refused.status, transport.requests().len()),
+        (StatusCode::UNAUTHORIZED, 0)
+    );
 }

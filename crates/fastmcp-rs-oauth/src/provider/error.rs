@@ -144,6 +144,10 @@ pub enum ProviderError {
     /// reached.
     #[error("the provider failed: {0}")]
     Failed(#[source] Box<dyn StdError + Send + Sync>),
+    /// The client's metadata document cannot be fetched now.  The client
+    /// gets 503 with `temporarily_unavailable`, and may try again.
+    #[error("the client's metadata document cannot be fetched now")]
+    Unavailable,
 }
 
 impl ProviderError {

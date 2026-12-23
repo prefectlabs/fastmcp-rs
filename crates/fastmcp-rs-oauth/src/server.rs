@@ -366,10 +366,11 @@ pub(crate) struct Config {
 
 impl Config {
     /// Whether `resource` is this server's MCP endpoint, ignoring a
-    /// trailing `/`.  `None`, or a server that has not served its routes
+    /// trailing `/`.  One over 2,048 bytes is not.  `None`, or a server that has not served its routes
     /// and so does not know its endpoint, is not.
     pub(crate) fn is_ours(&self, resource: Option<&str>) -> bool {
         let ours = self.resource.get().map(|r| r.trim_end_matches('/'));
+        let resource = resource.filter(|resource| resource.len() <= MAX_RESOURCE);
         ours.is_some() && resource.map(|r| r.trim_end_matches('/')) == ours
     }
 
@@ -382,6 +383,9 @@ impl Config {
         (requested.is_none() || self.is_ours(requested)).then(|| ours.clone())
     }
 }
+
+/// The longest `resource`, in bytes, that can name the server.
+const MAX_RESOURCE: usize = 2048;
 
 /// RFC 8414 metadata, with the members and in the order of the MCP SDK's
 /// `OAuthMetadata`, leaving out the members that are not set.
@@ -498,9 +502,12 @@ impl<P: OAuthProvider> Shared<P> {
         &self,
         client_id: &str,
     ) -> Result<Option<ClientInfo>, ProviderError> {
+        if client_id.len() > crate::cimd::MAX_CLIENT_ID {
+            return Ok(None);
+        }
         match &self.config.cimd {
             Some(cimd) if cimd.is_cimd_client_id(client_id) => {
-                let client = cimd.get_client(client_id).await;
+                let client = cimd.resolve(client_id).await?;
                 Ok(client.map(|mut client| {
                     client
                         .required_patterns

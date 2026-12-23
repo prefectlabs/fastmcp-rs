@@ -145,6 +145,11 @@ impl OidcProvider {
             Some(verifier) => builder.verifier(verifier),
             None => builder.required_scopes(self.scopes),
         };
+        if bind_client {
+            // Cognito's access tokens name their app in client_id, which
+            // the wrapper below checks, and carry no audience.
+            builder = builder.any_audience();
+        }
         let proxy = builder.discovery(options).discover().await?;
         if bind_client {
             return Ok(proxy.map_verifier(|jwt| AwsCognitoTokenVerifier::new(jwt, [client_id])));

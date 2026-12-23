@@ -10,7 +10,8 @@ use axum::{
 use rstest::rstest;
 
 use crate::support::{
-    Behavior, VERIFIER, code, exchange, get, post, public_client, register, routes_of, send, server,
+    Behavior, VERIFIER, code, exchange, get, post, post_json, public_client, register, routes_of,
+    send, server,
 };
 
 async fn router() -> axum::Router {
@@ -320,4 +321,67 @@ fn raw_header(path: &str, value: &'static [u8]) -> Request<Body> {
             "client_id=c&grant_type=refresh_token&refresh_token=x",
         ))
         .unwrap()
+}
+
+/// What a request stores is bounded, since anyone may send one.
+#[tokio::test]
+async fn a_long_code_challenge_is_refused() {
+    let query = "/authorize?response_type=code&client_id=c&code_challenge_method=S256";
+    let long = "a".repeat(129);
+    let request = get(&format!("{query}&code_challenge={long}"));
+    let answer = send(&router().await, request).await;
+    let why = answer.location_param("error_description").unwrap();
+    assert_eq!(
+        why,
+        "code_challenge: String should have at most 128 characters"
+    );
+}
+
+#[tokio::test]
+async fn a_large_registration_is_refused() {
+    let name = "n".repeat(16 * 1024);
+    let metadata = serde_json::json!({
+        "client_name": name,
+        "redirect_uris": ["http://localhost/cb"],
+    });
+    let request = post_json("/register", &metadata.to_string());
+    let answer = send(&router().await, request).await;
+    assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+    assert!(
+        answer.body.contains("at most 16384 bytes"),
+        "{}",
+        answer.body
+    );
+}
+
+#[tokio::test]
+async fn a_scope_named_many_times_is_granted_once() {
+    let server = server(Behavior::Normal);
+    let mut client = public_client("c");
+    client.scope = Some("read write".to_owned());
+    register(&server, vec![client]).await;
+    let router = routes_of(&server);
+    let code = code(&router, "c", "&scope=read+write+read+read").await;
+    let answer = send(
+        &router,
+        post("/token", &exchange("c", &code, VERIFIER), &[]),
+    )
+    .await;
+    assert_eq!(answer.json()["scope"], "read write");
+}
+
+/// The server's own endpoint, but for the slashes after it.
+#[tokio::test]
+async fn a_long_resource_is_not_the_servers() {
+    let long = format!(
+        "&resource=http%3A%2F%2Flocalhost%3A8000%2Fmcp{}",
+        "/".repeat(2048)
+    );
+    let answer = send(
+        &router().await,
+        get(&crate::support::authorize_query("c", &long)),
+    )
+    .await;
+    let error = answer.location_param("error");
+    assert_eq!(error.as_deref(), Some("invalid_target"));
 }

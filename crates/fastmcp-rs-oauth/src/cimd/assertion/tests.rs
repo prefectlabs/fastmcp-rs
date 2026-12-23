@@ -209,12 +209,14 @@ async fn a_key_set_that_never_arrives_is_invalid_and_the_reason_is_only_logged()
             &document(&json!({"jwks_uri": JWKS})),
         )
         .await;
-    let logged = format!(
-        "CIMD client assertion has no key client_id={CLIENT:?} error=failed to fetch JWKS: no answer within 30s from {JWKS}"
-    );
+    let why = format!("error=failed to fetch JWKS: no answer within 30s from {JWKS}");
+    let logged = vec![
+        format!("fetching a CIMD client's key set failed url={JWKS:?} {why}"),
+        format!("CIMD client assertion has no key client_id={CLIENT:?} {why}"),
+    ];
     assert_eq!(
         (result, logs.messages()),
-        (Err("Invalid JWT assertion".to_owned()), vec![logged])
+        (Err("Invalid JWT assertion".to_owned()), logged)
     );
 }
 
@@ -486,4 +488,36 @@ async fn expired_jtis_are_dropped_once_a_minute() {
         (before_a_minute, after_a_minute, validator.remembered()),
         (2, 1, 0)
     );
+}
+
+#[tokio::test]
+async fn a_key_set_that_cannot_be_fetched_is_no_warning_of_the_servers() {
+    let (logs, _guard) = Logs::capture();
+    let transport = Arc::new(FakeTransport::default());
+    transport.serve(JWKS, Reply::Respond(503, Vec::new(), Vec::new()));
+    let validator = validator_on(transport, Clock::system());
+    let doc = document(&json!({"jwks_uri": JWKS}));
+    let assertion = unsigned(&json!({"alg": "RS256", "kid": "k"}));
+
+    let refused = validator.validate(&assertion, CLIENT, ENDPOINT, &doc).await;
+
+    refused.unwrap_err();
+    assert_eq!(logs.warnings(), Vec::<String>::new());
+    let logged = logs.messages().concat();
+    assert!(logged.contains("HTTP 503"), "{logged}");
+}
+
+#[tokio::test]
+async fn a_key_set_with_too_many_keys_is_refused() {
+    let (logs, _guard) = Logs::capture();
+    let keys = vec![json!({"kty": "RSA"}); 101];
+    let validator = validator_on(serving_keys(&json!({"keys": keys})), Clock::system());
+    let doc = document(&json!({"jwks_uri": JWKS}));
+    let assertion = unsigned(&json!({"alg": "RS256", "kid": "k"}));
+
+    let refused = validator.validate(&assertion, CLIENT, ENDPOINT, &doc).await;
+
+    refused.unwrap_err();
+    let logged = logs.messages().concat();
+    assert!(logged.contains("more than 100 keys"), "{logged}");
 }

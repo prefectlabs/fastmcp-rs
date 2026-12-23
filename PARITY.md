@@ -228,7 +228,20 @@ client, command or URL. Explicit lists refresh the backend. Lookups and
 verified skill files are cached for one caller at a time. URL connections
 are request-local. After initialization, pagination and skill downloads
 each have a 30-second deadline. Shared connections match progress by token
-and drop ambiguous logs during overlapping requests and refreshes.
+and forward a log only while exactly one request or refresh is in progress,
+in the order the backend sent them. After a request ends with no answer, logs
+are dropped until one that began later is answered. A command's first request
+after it exits runs on a new process; a request the old one may have read is
+not sent again. As in Go, a command that fails to start, or exits other than
+while idle after an answer, starts again at once the first time, then after
+100 ms doubling to 30 s, until a request succeeds. Python starts a program for
+each request. As in Go, a request goes to the new process only when nothing of
+it was written, or its one failed write fits in `PIPE_BUF`, under the same
+delay. A tool transform with no function and no retyped argument leaves a
+proxied tool's arguments to the backend, where Python checks them against the
+parent's schema; `ServedTool::proxied` is Go's `Tool.Proxied`. Arguments and results cross unchecked and unchanged, as
+in Python; an integer outside the 64-bit range becomes an `f64`, since
+`serde_json::Value` holds no larger one.
 List changes reach wrapped providers and the gateway filters notifications
 for each listener. The provider task hook forbids background
 execution before a task is created.
@@ -497,7 +510,23 @@ Chris decided (D-numbers are from the decisions record):
   header must equal `Host` and Host is not checked; loopback Host checks
   apply on loopback binds, with allowlists, or with protection on.
 - Auth audience: keep Python's default (no `aud` check when unset), warn once
-  at construction, document the spec MUST.
+  at construction, document the spec MUST. `OidcProxyBuilder` words the warning
+  for its own options, since its `audience` is also sent upstream, as in Python.
+- Bearer check: the endpoint checks the token before the method, for every
+  method. Python's default mode does so for GET, HEAD, POST, and DELETE and
+  answers other methods with 405 first; its stateless mode answers GET and HEAD
+  with 405 first too.
+- Request bodies: the OAuth routes read at most 64 KiB (Python 4 MiB, and no
+  limit at the token route), and a body must arrive within 30 seconds
+  (`HttpConfig::request_body_timeout`, which panics on zero, as Go's does;
+  Python has no limit), or gets 408.
+  Headers must arrive within 10 seconds.
+- Logging: a 500 from the MCP endpoint or an OAuth route is one error line with
+  its route. A failed upstream refresh is a warning, and one the provider
+  refused a debug line. Failed key set fetches
+  are a warning at most every 30 seconds. A handler error
+  after its caller cancelled is an info line, where Python's middleware sees a
+  cancellation and logs nothing; a time limit or a shutdown stays a warning.
 - Introspection `active` counts only for JSON boolean `true`; SSRF blocks
   `fec0::/10`; upstream failure 500 bodies do not leak upstream text;
   the Origin exemption applies only to public metadata GET/HEAD routes.
@@ -510,6 +539,14 @@ Chris decided (D-numbers are from the decisions record):
   per-grant lock, codes are bound to the issuing proxy, upstream lifetimes are
   capped at 10 years, OIDC discovery checks the issuer against the config URL
   unless skipped, and `AllowedClientRedirectURIs` also applies to CIMD clients.
+- What a stranger can make the server keep is bounded, as in Go: client IDs and
+  `resource` at 2,048 bytes, validators at 1,024, remembered errors at 256,
+  `code_challenge` at 128, registrations at 16 KiB, and each scope once.
+  Rust also bounds a parsed document at 32 KiB and a key set at 100 keys. A
+  document that cannot be fetched now answers 503 `temporarily_unavailable`. A
+  fetch waits up to 5 seconds for one of 128 places, 256 in Go, or a refresh
+  for one of 64; one address takes 32 connections, 64 in Go. Rust serves a stale
+  document when the new one is invalid, and Go does not.
 - `RetryMiddleware` retries a `tools/call` by default only when the tool is
   annotated idempotent or read-only; a custom `retry_if` replaces the default;
   no retry starts while blocking work of an earlier attempt is still running;

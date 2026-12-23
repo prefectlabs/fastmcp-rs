@@ -279,6 +279,52 @@ access tokens are opaque; the required scopes are then checked against
 the scopes the provider granted. `verifier` replaces the default
 verifier.
 
+What to set `audience` to depends on what the provider's access tokens name
+in `aud`:
+
+- An API or resource you registered with the provider, which it asks for by
+  an `audience` parameter: set `audience` to its identifier.
+- The client ID, or any audience the provider gives without being asked:
+  leave `audience` unset, so the provider is not sent a parameter it may
+  refuse, and give `verifier` a `JwtVerifier` with the audience, as below.
+- Nothing, because the access tokens are opaque: set `verify_id_token`,
+  which checks that the ID token names the client ID.
+
+With none of these, the proxy accepts access tokens the provider issued for
+any resource, as Python FastMCP does, and `discover` logs a warning.
+`any_audience` leaves the warning out, for a caller that checks in another
+way whom a token is for. MCP clients never present the provider's tokens:
+they hold tokens the proxy issued for this server. The check is on what the
+provider handed the proxy when a user signed in.
+
+```rust no_run
+use fastmcp::store::MemoryStore;
+use fastmcp_auth::JwtVerifier;
+use fastmcp_oauth::OidcProxyBuilder;
+
+# async fn build() -> Result<(), Box<dyn std::error::Error>> {
+// The provider's access tokens name the client ID, and it takes no audience
+// parameter, so only the verifier gets the audience.
+let verifier = JwtVerifier::builder()
+    .jwks_uri("https://auth.example.com/.well-known/jwks.json")
+    .issuer("https://auth.example.com")
+    .audience("upstream-client-id")
+    .build()?;
+let proxy = OidcProxyBuilder::new(
+    "https://auth.example.com/.well-known/openid-configuration",
+    "upstream-client-id",
+    "https://mcp.example.com",
+)
+.verifier(verifier)
+.discover()
+.await?
+.upstream_client_secret("upstream-client-secret")
+.store(MemoryStore::new())
+.build()?;
+# Ok(())
+# }
+```
+
 The document must name the issuer it was fetched from: the URL less
 `/.well-known/openid-configuration`, or the RFC 8414 form with
 `/.well-known/oauth-authorization-server` inserted after the host. A
@@ -369,7 +415,8 @@ These are deliberate, and each is stricter than Python:
   token. Python locks only its own refreshes.
 - When a refresh under a request fails, the token is refused if its grant
   has ended or cannot be read, even if the old upstream token still
-  verifies. Python serves the old token.
+  verifies. Python serves the old token. The failure is logged as a warning,
+  or at debug level when the provider answered and refused.
 - A lifetime from the provider is held between 0 and 10 years, so a
   negative or huge `refresh_expires_in` cannot make a record
   that never expires or one the store refuses. Python stores what it is

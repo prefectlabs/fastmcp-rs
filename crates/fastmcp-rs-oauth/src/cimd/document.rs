@@ -149,6 +149,56 @@ impl CimdDocument {
     }
 }
 
+/// What each value costs in memory besides its text: its place in a list and
+/// its allocation.
+const VALUE: usize = 56;
+
+/// What an object costs besides its members: `serde_json` keeps them in a
+/// B-tree, whose nodes have room for eleven members each.
+const OBJECT: usize = 640;
+
+fn value_footprint(value: &Value) -> usize {
+    VALUE
+        + match value {
+            Value::String(text) => text.len(),
+            Value::Array(items) => items.iter().map(value_footprint).sum(),
+            Value::Object(members) => object_footprint(members),
+            Value::Null | Value::Bool(_) | Value::Number(_) => 0,
+        }
+}
+
+fn object_footprint(members: &Map<String, Value>) -> usize {
+    let each = members
+        .iter()
+        .map(|(name, value)| VALUE + name.len() + value_footprint(value));
+    OBJECT + each.sum::<usize>()
+}
+
+impl CimdDocument {
+    /// About how many bytes of memory the document takes.
+    pub(super) fn footprint(&self) -> usize {
+        let lists = [&self.redirect_uris, &self.grant_types, &self.response_types];
+        let lists = lists.into_iter().chain(&self.contacts).flatten();
+        let texts = [
+            &self.client_name,
+            &self.client_uri,
+            &self.logo_uri,
+            &self.scope,
+            &self.tos_uri,
+            &self.policy_uri,
+            &self.jwks_uri,
+            &self.software_id,
+            &self.software_version,
+        ];
+        let texts = lists.chain(texts.into_iter().flatten());
+        let jwks = self.jwks.as_ref().map_or(0, object_footprint);
+        size_of::<Self>()
+            + self.client_id.len()
+            + texts.map(|text| VALUE + text.len()).sum::<usize>()
+            + jwks
+    }
+}
+
 impl TryFrom<Value> for CimdDocument {
     type Error = InvalidDocument;
 

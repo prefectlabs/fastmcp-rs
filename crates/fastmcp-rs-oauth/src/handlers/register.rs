@@ -14,7 +14,7 @@ use axum::{
 use serde_json::{Map, Value};
 
 use super::{
-    cors, internal_error, json, method_not_allowed, read_body_up_to,
+    cors, internal_error, json, method_not_allowed, read_body,
     validation::{Errors, REQUIRED, STRING, literal_message},
 };
 use crate::{
@@ -31,6 +31,9 @@ const AUTH_METHODS: [&str; 4] = [
     "private_key_jwt",
 ];
 const KNOWN_GRANT_TYPES: [&str; 3] = ["authorization_code", "refresh_token", JWT_BEARER_GRANT_TYPE];
+
+/// The endpoint's path, which its log lines name.
+const ROUTE: &str = "/register";
 
 /// The route of the registration endpoint.
 pub(crate) fn register<P: OAuthProvider>(shared: Arc<Shared<P>>) -> MethodRouter {
@@ -49,12 +52,6 @@ pub(crate) fn register<P: OAuthProvider>(shared: Arc<Shared<P>>) -> MethodRouter
     })
 }
 
-/// The largest registration body this endpoint reads.  Client metadata
-/// is a few hundred bytes, and registration needs no credentials, so the
-/// 4 MiB the other endpoints read would let anyone store 4 MiB per
-/// request.  Python reads up to 4 MiB.
-const MAX_REGISTRATION_BODY: usize = 64 * 1024;
-
 fn refuse(description: &str) -> Response {
     refuse_with("invalid_client_metadata", description)
 }
@@ -64,16 +61,24 @@ fn refuse_with(error: &str, description: &str) -> Response {
     json(StatusCode::BAD_REQUEST, body, &[])
 }
 
+/// The largest registration, in bytes, since each one is stored.  Real ones
+/// are a few hundred bytes.
+const MAX_METADATA: usize = 16 << 10;
+
 // The provider is the only part of registration that depends on `P`, so
 // the rest is in functions that are compiled once.
 async fn handle<P: OAuthProvider>(shared: &Shared<P>, request: Request<Body>) -> Response {
     // The route exists only when registration is enabled, so the options
     // are always there.
     let options = shared.config.registration.clone().unwrap_or_default();
-    let body = match read_body_up_to(request, MAX_REGISTRATION_BODY).await {
+    let body = match read_body(request).await {
         Ok((_, body)) => body,
         Err(response) => return response,
     };
+    if body.len() > MAX_METADATA {
+        let limit = format!("The client metadata must be at most {MAX_METADATA} bytes");
+        return refuse(&limit);
+    }
     let client = match prepare(&body, &options, shared.config.public_registration) {
         Ok(client) => client,
         Err(response) => return response,
@@ -191,7 +196,7 @@ fn answer(registered: Result<(), ProviderError>, client: &ClientInfo) -> Respons
             let body = super::error_body(error.as_str(), error_description.as_deref());
             json(StatusCode::BAD_REQUEST, body, &[])
         }
-        Err(other) => internal_error(&other),
+        Err(other) => internal_error(ROUTE, &other),
     }
 }
 

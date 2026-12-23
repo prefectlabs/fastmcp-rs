@@ -13,7 +13,7 @@ use http::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::Value;
 use tokio::sync::{Semaphore, watch};
 use tracing::{
-    Event, Metadata, Subscriber,
+    Event, Level, Metadata, Subscriber,
     field::{Field, Visit},
     span,
 };
@@ -177,7 +177,7 @@ impl ManualClock {
 /// Records the message of each event on this thread until the guard
 /// drops, with its other fields after it as `name=value`.
 #[derive(Clone, Default)]
-pub(super) struct Logs(Arc<Mutex<Vec<String>>>);
+pub(super) struct Logs(Arc<Mutex<Vec<(Level, String)>>>);
 
 impl Logs {
     pub(super) fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
@@ -187,7 +187,14 @@ impl Logs {
     }
 
     pub(super) fn messages(&self) -> Vec<String> {
-        self.0.lock().unwrap().clone()
+        let events = self.0.lock().unwrap().clone();
+        events.into_iter().map(|(_, message)| message).collect()
+    }
+
+    pub(super) fn warnings(&self) -> Vec<String> {
+        let mut events = self.0.lock().unwrap().clone();
+        events.retain(|(level, _)| *level == Level::WARN);
+        events.into_iter().map(|(_, message)| message).collect()
     }
 }
 
@@ -222,7 +229,8 @@ impl Subscriber for Logs {
     fn event(&self, event: &Event<'_>) {
         let mut fields = Fields(String::new());
         event.record(&mut fields);
-        self.0.lock().unwrap().push(fields.0);
+        let level = *event.metadata().level();
+        self.0.lock().unwrap().push((level, fields.0));
     }
 
     fn enter(&self, _: &span::Id) {}

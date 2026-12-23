@@ -40,6 +40,7 @@ httpdate.workspace = true
 futures.workspace = true
 
 [dev-dependencies]
+tracing-subscriber.workspace = true
 fastmcp-rs = { workspace = true, features = ["http-server", "http-client"] }
 fastmcp-rs-auth = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "test-util", "process", "io-util", "net"] }

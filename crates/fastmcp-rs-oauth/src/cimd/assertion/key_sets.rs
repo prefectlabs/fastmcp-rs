@@ -45,6 +45,22 @@ const REFRESH_INTERVAL: f64 = 30.0;
 /// recently is dropped.
 pub(super) const MAX_KEY_SETS: usize = 100;
 
+/// The most keys a set may have.
+const MAX_KEYS: usize = 100;
+
+/// The members of a key that finding it or verifying with it reads.
+const MEMBERS: [&str; 7] = ["kty", "kid", "n", "e", "crv", "x", "y"];
+
+/// The members of `key` that are used, so that a set takes about as much
+/// memory as its body, whatever else is in it.
+fn used(key: &Map<String, Value>) -> Map<String, Value> {
+    let texts = MEMBERS.into_iter().filter_map(|name| {
+        let text = key.get(name).filter(|value| value.is_string())?;
+        Some((name.to_owned(), text.clone()))
+    });
+    texts.collect()
+}
+
 /// The answer to an assertion whose key is not cached while the last fetch
 /// is less than [`REFRESH_INTERVAL`] ago.
 const WAIT: &str = "no matching fresh JWKS key; refresh available shortly";
@@ -79,6 +95,12 @@ impl Family {
 type Keys = Arc<[Map<String, Value>]>;
 type Outcome = Result<Keys, String>;
 type Fetch = Shared<BoxFuture<'static, Outcome>>;
+
+/// What a request for a key goes on with.
+enum Found {
+    Key(Map<String, Value>),
+    Fetch(Fetch),
+}
 
 /// Fetches and caches key sets; clones share them.
 #[derive(Clone, Debug)]
@@ -176,33 +198,42 @@ impl KeySets {
         kid: &str,
         family: Family,
     ) -> Result<Map<String, Value>, String> {
-        let fetch = {
-            let mut state = self.0.lock();
-            let now = self.0.clock.now();
-            state.uses += 1;
-            let uses = state.uses;
-            let mut tried_at = None;
-            if let Some(cached) = state.sets.get_mut(url) {
-                cached.used = uses;
-                let fresh = cached.fetched_at.is_some_and(|at| now - at < TTL);
-                if let Some(key) = lookup(&cached.keys, kid, family).filter(|_| fresh) {
-                    return Ok(key.clone());
-                }
-                tried_at = Some(cached.tried_at);
-            }
-            let running = state.running.get(url).and_then(|(_, f)| f.upgrade());
-            match running {
-                Some(fetch) => fetch,
-                None if tried_at.is_some_and(|at| now - at < REFRESH_INTERVAL) => {
-                    return Err(WAIT.to_owned());
-                }
-                None => self.start(&mut state, url, now)?,
-            }
+        let found = self.0.slots.wait(|| self.find(url, kid, family)).await?;
+        let fetch = match found? {
+            Found::Key(key) => return Ok(key),
+            Found::Fetch(fetch) => fetch,
         };
         let keys = fetch.await?;
         lookup(&keys, kid, family)
             .cloned()
             .ok_or_else(|| missing(&keys, kid, family))
+    }
+
+    /// The cached key, the fetch to wait for, or why there will be neither;
+    /// or why no fetch has a place.
+    fn find(&self, url: &str, kid: &str, family: Family) -> Result<Result<Found, String>, String> {
+        let mut state = self.0.lock();
+        let now = self.0.clock.now();
+        state.uses += 1;
+        let uses = state.uses;
+        let mut tried_at = None;
+        if let Some(cached) = state.sets.get_mut(url) {
+            cached.used = uses;
+            let fresh = cached.fetched_at.is_some_and(|at| now - at < TTL);
+            if let Some(key) = lookup(&cached.keys, kid, family).filter(|_| fresh) {
+                return Ok(Ok(Found::Key(key.clone())));
+            }
+            tried_at = Some(cached.tried_at);
+        }
+        let running = state.running.get(url).and_then(|(_, f)| f.upgrade());
+        let fetch = match running {
+            Some(fetch) => fetch,
+            None if tried_at.is_some_and(|at| now - at < REFRESH_INTERVAL) => {
+                return Ok(Err(WAIT.to_owned()));
+            }
+            None => self.start(&mut state, url, now)?,
+        };
+        Ok(Ok(Found::Fetch(fetch)))
     }
 
     /// Starts a fetch of `url` at `now` when the limits allow one more,
@@ -238,6 +269,11 @@ impl KeySets {
         let inner = self.0.clone();
         let fetch = async move {
             let outcome = inner.download(&slot.url).await;
+            // The set is the client's own, so its absence is not the
+            // server's to warn about.
+            if let Err(error) = &outcome {
+                tracing::debug!(url = slot.url, %error, "fetching a CIMD client's key set failed");
+            }
             inner.finish(&slot, &outcome);
             outcome
         }
@@ -308,7 +344,10 @@ impl Inner {
             None => &[],
             Some(_) => return Err("failed to process JWKS: keys is not a list".to_owned()),
         };
-        Ok(keys.iter().filter_map(Value::as_object).cloned().collect())
+        if keys.len() > MAX_KEYS {
+            return Err(format!("failed to process JWKS: more than {MAX_KEYS} keys"));
+        }
+        Ok(keys.iter().filter_map(Value::as_object).map(used).collect())
     }
 
     /// Records the end of a fetch: the keys it found replace the cached

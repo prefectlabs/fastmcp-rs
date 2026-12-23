@@ -99,7 +99,7 @@ async fn callers_that_hang_up_start_one_fetch_and_leave_none_running() {
     let tarpit = Arc::new(Tarpit::default());
     let limits = Limits {
         max_fetches: 1,
-        reserved_for_cached: 0,
+        max_refreshes: 0,
         per_domain: 1,
         ..Limits::default()
     };
@@ -148,12 +148,12 @@ async fn concurrent_callers_share_one_fetch_of_a_key_set() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn fetches_of_key_sets_are_limited_in_all_and_per_domain() {
     let tarpit = Arc::new(Tarpit::default());
     let limits = Limits {
         max_fetches: 2,
-        reserved_for_cached: 0,
+        max_refreshes: 0,
         per_domain: 1,
         ..Limits::default()
     };
@@ -312,7 +312,7 @@ fn an_algorithm_names_the_type_of_its_key(#[case] alg: &str, #[case] family: Fam
 
 /// Key sets and documents share one manager's fetches, so a domain whose
 /// document fetches hold its share cannot start a key set fetch as well.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_key_set_fetch_counts_against_the_document_fetches_of_its_domain() {
     let (limits, slots) = (Limits::default(), FetchSlots::default());
     let _documents: Vec<_> = (0..limits.per_domain)
@@ -349,4 +349,26 @@ async fn a_fetch_whose_callers_hung_up_is_tried_again_after_30_seconds() {
         (first, soon, later, tarpit.counts().0),
         (None, Some(Err(WAIT.to_owned())), None, 2)
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_key_set_fetch_waits_for_a_place() {
+    let (limits, slots) = (Limits::default(), FetchSlots::default());
+    let documents: Vec<_> = (0..limits.per_domain)
+        .map(|_| {
+            slots
+                .take(&limits, "example.com", false, "documents")
+                .unwrap()
+        })
+        .collect();
+    let transport = fake(URI, Reply::json(&json!({"keys": [rsa("a")]}), &[]));
+    let timeout = Duration::from_secs(30);
+    let sets = KeySets::new(transport, Clock::system(), timeout, limits, slots);
+
+    let (found, ()) = tokio::join!(sets.key(URI, "a", Family::Rsa), async {
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        drop(documents);
+    });
+
+    assert!(found.is_ok(), "{found:?}");
 }

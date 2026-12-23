@@ -20,6 +20,9 @@ use crate::{
     server::Shared,
 };
 
+/// The endpoint's path, which its log lines name.
+const ROUTE: &str = "/revoke";
+
 /// The route of the revocation endpoint.
 pub(crate) fn revoke<P: OAuthProvider>(shared: Arc<Shared<P>>) -> MethodRouter {
     any(move |request: Request<Body>| {
@@ -52,7 +55,7 @@ async fn handle<P: OAuthProvider>(shared: &Shared<P>, request: Request<Body>) ->
             let body = super::error_body("unauthorized_client", Some(&message));
             return json(StatusCode::UNAUTHORIZED, body, &[]);
         }
-        Err(AuthFailure::Failed(failure)) => return internal_error(&failure),
+        Err(AuthFailure::Failed(failure)) => return super::failed(ROUTE, &failure),
     };
     // The SDK's `RevocationRequest`, except that `client_secret` may be
     // left out here.  The SDK requires the member even from a client with
@@ -92,7 +95,7 @@ async fn handle<P: OAuthProvider>(shared: &Shared<P>, request: Request<Body>) ->
     };
     let found = match found {
         Ok(found) => found,
-        Err(failure) => return internal_error(&failure),
+        Err(failure) => return internal_error(ROUTE, &failure),
     };
     // RFC 7009 section 2.2: a token that is unknown or another client's
     // gets the same answer as one that was revoked, so the endpoint does
@@ -102,7 +105,7 @@ async fn handle<P: OAuthProvider>(shared: &Shared<P>, request: Request<Body>) ->
         Some(found) => Some(provider.revoke_token(found).await),
         None => None,
     } {
-        return internal_error(&failure);
+        return internal_error(ROUTE, &failure);
     }
     let mut response = StatusCode::OK.into_response();
     for (name, value) in NO_STORE {

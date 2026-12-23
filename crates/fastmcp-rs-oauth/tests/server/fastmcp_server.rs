@@ -7,7 +7,11 @@ use std::time::Duration;
 use fastmcp::{FastMCP, transport::HttpConfig};
 use reqwest::{Client, StatusCode, redirect::Policy};
 use rstest::rstest;
-use tokio::{net::TcpListener, sync::oneshot};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::oneshot,
+};
 
 use crate::support::{
     Behavior, Fixture, VERIFIER, authorize_query, builder_at, exchange, public_client, register,
@@ -180,4 +184,48 @@ async fn the_servers_body_limit_covers_the_auth_routes(#[case] path: &str) {
         .unwrap();
 
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+/// Everything the server at `url` sends a client that posts all of a body
+/// to `path` but its last byte, until the server closes the connection.
+async fn unfinished(url: &str, path: &str) -> String {
+    let address = url.strip_prefix("http://").unwrap();
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nHost: {address}\r\nContent-Length: 12\r\n\
+         Content-Type: application/x-www-form-urlencoded\r\n\r\nclient_id=c"
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).await.unwrap();
+    answer
+}
+
+/// The endpoints ask for no token, so nothing but the timeout ends the wait
+/// for a body that never finishes.
+#[rstest]
+#[tokio::test]
+async fn a_body_that_never_finishes_gets_408(
+    #[values("/token", "/revoke", "/register", "/authorize")] path: &str,
+    #[values(true, false)] mounted: bool,
+) {
+    let config = HttpConfig::default().request_body_timeout(Duration::from_millis(50));
+
+    let answer = if mounted {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let builder = builder_at(Fixture::new(Behavior::Normal), &url);
+        let mcp = FastMCP::new("oauth").auth(builder.build().unwrap());
+        let app = mcp.auth_routes(&config).unwrap();
+        let serving = tokio::spawn(axum::serve(listener, app).into_future());
+        let answer = unfinished(&url, path).await;
+        serving.abort();
+        answer
+    } else {
+        let (url, _stop) = serve_with("127.0.0.1", config).await;
+        unfinished(&url, path).await
+    };
+
+    assert!(answer.starts_with("HTTP/1.1 408 "), "{answer}");
+    assert!(answer.ends_with("Request body took too long to arrive"));
 }

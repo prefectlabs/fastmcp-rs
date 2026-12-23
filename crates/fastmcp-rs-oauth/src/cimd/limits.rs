@@ -12,20 +12,23 @@ use std::{
 };
 
 use fastmcp_auth::ssrf::ConnectGate;
+use tokio::sync::Notify;
 use url::{Host, Url};
 
 /// The limits a [`DocumentFetcher`](super::fetcher::DocumentFetcher)
 /// enforces.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Limits {
-    /// The most fetches that run at once.
+    /// The most fetches of new documents and key sets that run at once.
     pub(super) max_fetches: usize,
-    /// How many of those only a refresh of a document already in the cache
-    /// may use, so that refreshes go on while new URLs take the rest.
-    pub(super) reserved_for_cached: usize,
+    /// The most refreshes of documents already in the cache that run at
+    /// once, which are apart from the others, so that refreshes go on while
+    /// new URLs take every place of theirs.
+    pub(super) max_refreshes: usize,
     /// The most fetches that run at once against one registrable domain,
     /// so that every slow fetch needs a domain of its own, not just a name
-    /// under one.
+    /// under one.  Refreshes of cached documents have a share of their own,
+    /// so slow new URLs at a domain do not stop them.
     pub(super) per_domain: usize,
     /// How long past its freshness a cached document is still served when
     /// its refresh is refused or fails.
@@ -36,27 +39,75 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             max_fetches: 128,
-            reserved_for_cached: 32,
+            max_refreshes: 64,
             per_domain: 4,
             max_staleness: Duration::from_hours(1),
         }
     }
 }
 
+/// How often one message that a request from anyone can cause is logged as a
+/// warning: this many times in this many seconds.
+const MAX_WARNINGS: u32 = 10;
+const WARNINGS_INTERVAL: f64 = 60.0;
+
+/// Limits how often one message is logged, so that a flood of requests does
+/// not flood the log.
+#[derive(Debug, Default)]
+pub(super) struct Warnings(Mutex<Window>);
+
+#[derive(Debug, Default)]
+struct Window {
+    since: f64,
+    logged: u32,
+    suppressed: u64,
+}
+
+impl Warnings {
+    /// Calls `log` unless the message was logged often enough of late, and
+    /// says whether it did.  `log` gets how many the last interval left out,
+    /// if any.
+    pub(super) fn log(&self, now: f64, log: impl FnOnce(Option<u64>)) -> bool {
+        let mut window = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut left_out = 0;
+        if now - window.since >= WARNINGS_INTERVAL {
+            left_out = window.suppressed;
+            *window = Window {
+                since: now,
+                ..Window::default()
+            };
+        }
+        let due = window.logged < MAX_WARNINGS;
+        window.logged += u32::from(due);
+        window.suppressed += u64::from(!due);
+        drop(window);
+        if due {
+            log((left_out > 0).then_some(left_out));
+        }
+        due
+    }
+}
+
+/// How long a fetch waits for a place.
+const PLACE_WAIT: Duration = Duration::from_secs(5);
+
 /// The fetches one manager is running, documents and key sets together,
 /// so that [`Limits`] bound them all: a client cannot get twice the share
 /// by naming a slow server as both its document's host and its key set's.
 #[derive(Clone, Debug, Default)]
-pub(super) struct FetchSlots(Arc<Mutex<Running>>);
+pub(super) struct FetchSlots {
+    running: Arc<Mutex<Running>>,
+    freed: Arc<Notify>,
+}
 
 #[derive(Debug, Default)]
 struct Running {
-    /// How many fetches run against each registrable domain.
-    by_domain: HashMap<String, usize>,
-    /// How many run in all.
-    all: usize,
-    /// How many of those are not refreshes of a cached document.
+    /// How many fetches run against each registrable domain that are not
+    /// refreshes, and how many that are.
+    by_domain: HashMap<(String, bool), usize>,
+    /// How many of either run in all.
     new: usize,
+    refreshes: usize,
 }
 
 /// One running fetch's place, given back when it drops.
@@ -70,8 +121,7 @@ pub(super) struct FetchSlot {
 impl FetchSlots {
     /// A place for one more fetch against `domain` of `what` (`documents`
     /// or `key sets`, for the refusal), or why there is none: every fetch
-    /// is taken, the ones left are reserved for refreshes and this is not
-    /// one, or the domain has its share.
+    /// of its kind, a refresh or not, is taken, or the domain has its share.
     pub(super) fn take(
         &self,
         limits: &Limits,
@@ -80,25 +130,23 @@ impl FetchSlots {
         what: &str,
     ) -> Result<FetchSlot, String> {
         let mut running = self.lock();
-        let for_new = limits
-            .max_fetches
-            .saturating_sub(limits.reserved_for_cached);
-        let in_domain = running.by_domain.get(domain).copied().unwrap_or(0);
-        if running.all >= limits.max_fetches {
+        let share = (domain.to_owned(), refresh);
+        let in_domain = running.by_domain.get(&share).copied().unwrap_or(0);
+        let (all, most) = if refresh {
+            (running.refreshes, limits.max_refreshes)
+        } else {
+            (running.new, limits.max_fetches)
+        };
+        if all >= most {
             return Err(format!("Too many CIMD {what} are being fetched at once"));
-        }
-        if !refresh && running.new >= for_new {
-            return Err(format!(
-                "Too many new CIMD {what} are being fetched at once"
-            ));
         }
         if in_domain >= limits.per_domain {
             return Err(format!(
                 "Too many CIMD {what} from {domain} are being fetched at once"
             ));
         }
-        *running.by_domain.entry(domain.to_owned()).or_default() += 1;
-        running.all += 1;
+        *running.by_domain.entry(share).or_default() += 1;
+        running.refreshes += usize::from(refresh);
         running.new += usize::from(!refresh);
         Ok(FetchSlot {
             slots: self.clone(),
@@ -109,24 +157,50 @@ impl FetchSlots {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Running> {
         // Each change is complete before anything that can panic.
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.running.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Runs `attempt` until it takes a place, for a few seconds at most, and
+    /// then fails with its last refusal.
+    pub(super) async fn wait<T, E>(
+        &self,
+        mut attempt: impl FnMut() -> Result<T, E>,
+    ) -> Result<T, E> {
+        let deadline = tokio::time::Instant::now() + PLACE_WAIT;
+        loop {
+            // Listens before it looks, so that it misses no place given back
+            // in between.
+            let mut freed = std::pin::pin!(self.freed.notified());
+            freed.as_mut().enable();
+            let refused = match attempt() {
+                Ok(taken) => return Ok(taken),
+                Err(refused) => refused,
+            };
+            if tokio::time::timeout_at(deadline, freed).await.is_err() {
+                return Err(refused);
+            }
+        }
     }
 
     /// How many fetches run in all.
     #[cfg(test)]
     pub(super) fn running(&self) -> usize {
-        self.lock().all
+        let running = self.lock();
+        running.new + running.refreshes
     }
 }
 
 impl Drop for FetchSlot {
     fn drop(&mut self) {
         let mut running = self.slots.lock();
-        let count = running.by_domain.entry(self.domain.clone()).or_default();
+        let share = (self.domain.clone(), self.refresh);
+        let count = running.by_domain.entry(share).or_default();
         *count = count.saturating_sub(1);
         running.by_domain.retain(|_, count| *count > 0);
-        running.all -= 1;
+        running.refreshes -= usize::from(self.refresh);
         running.new -= usize::from(!self.refresh);
+        drop(running);
+        self.slots.freed.notify_waiters();
     }
 }
 

@@ -32,12 +32,12 @@ pub(super) fn fetcher_with(limits: Limits) -> (DocumentFetcher, Arc<FakeTranspor
     (fetcher, transport, clock)
 }
 
-/// A fetcher that runs at most `max_fetches` fetches at once, none of
-/// them reserved.
+/// A fetcher that runs at most `max_fetches` fetches at once, and no
+/// refreshes.
 fn limited_fetcher(max_fetches: usize) -> (DocumentFetcher, Arc<FakeTransport>, ManualClock) {
     fetcher_with(Limits {
         max_fetches,
-        reserved_for_cached: 0,
+        max_refreshes: 0,
         ..Limits::default()
     })
 }
@@ -243,12 +243,12 @@ async fn a_fetch_that_never_answers_times_out() {
 }
 
 #[tokio::test]
-async fn a_failure_is_answered_from_the_cache_for_thirty_seconds() {
+async fn a_failure_is_answered_from_the_cache_for_ten_seconds() {
     let (fetcher, transport, clock) = fetcher();
     transport.serve(URL, Reply::Fail(ssrf::Error::Fetch("down".to_owned())));
     transport.serve(URL, Reply::json(&document(), &[]));
     let first = fetcher.fetch(URL).await.unwrap_err();
-    clock.advance(29.0);
+    clock.advance(9.0);
     let remembered = fetcher.fetch(URL).await.unwrap_err();
     let requests_then = transport.requests().len();
     clock.advance(1.0);
@@ -322,7 +322,7 @@ async fn a_caller_that_hangs_up_does_not_cancel_the_fetch() {
     );
 }
 
-#[tokio::test(flavor = "current_thread")]
+#[tokio::test(start_paused = true)]
 async fn a_fetch_past_the_limit_is_refused_without_fetching() {
     let (fetcher, transport, _) = limited_fetcher(1);
     transport.serve(URL, Reply::Hang);
@@ -334,7 +334,7 @@ async fn a_fetch_past_the_limit_is_refused_without_fetching() {
     transport.received(1).await;
     let refused = fetcher.fetch("https://other.example.com/m").await;
     let cached = fetcher.cached("https://other.example.com/m").is_some();
-    let expected = FetchError::new("Too many CIMD documents are being fetched at once");
+    let expected = FetchError::temporary("Too many CIMD documents are being fetched at once");
     assert_eq!(
         (refused, transport.requests().len(), cached),
         (Err(expected), 1, false)
@@ -391,8 +391,9 @@ async fn the_ssrf_fetcher_refuses_a_loopback_document() {
 #[case::loopback_v6("https://[::1]/jwks.json", Err("URL names a blocked IP address"))]
 #[case::unparsable("not a url", Err("URL must use HTTPS, got: "))]
 fn a_jwks_uri_is_checked_before_any_fetch(#[case] uri: &str, #[case] expected: Result<(), &str>) {
-    let expected = expected
-        .map_err(|reason| FetchError(format!("CIMD jwks_uri failed SSRF validation: {reason}")));
+    let expected = expected.map_err(|reason| {
+        FetchError::new(format!("CIMD jwks_uri failed SSRF validation: {reason}"))
+    });
     assert_eq!(check_jwks_uri(uri), expected);
 }
 
@@ -437,7 +438,7 @@ async fn a_full_cache_makes_room_for_a_new_document() {
 
 /// Documents and key sets share one manager's fetches, so a domain whose
 /// key set fetches hold its share cannot start a document fetch as well.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_document_fetch_counts_against_the_key_set_fetches_of_its_domain() {
     let (fetcher, transport, _) = fetcher();
     transport.serve(URL, Reply::json(&document(), &[]));
@@ -456,7 +457,7 @@ async fn a_document_fetch_counts_against_the_key_set_fetches_of_its_domain() {
     let busy = "Too many CIMD documents from example.com are being fetched at once";
     assert_eq!(
         (refused, transport.requests().len()),
-        (Err(FetchError::new(busy)), 0)
+        (Err(FetchError::temporary(busy)), 0)
     );
 }
 
@@ -493,4 +494,66 @@ async fn a_flood_from_one_domain_leaves_other_documents_cached() {
 
     let requests = transport.requests().iter().filter(|r| r.url == URL).count();
     assert_eq!(requests, 1);
+}
+
+/// A body of 5,120 bytes, as large as a fetch reads.
+fn crowded(member: &str, item: &str) -> Reply {
+    let start = format!(r#"{{"client_id":"{URL}","redirect_uris":["http://localhost/cb"],"#);
+    let room = 5120 - start.len() - member.len() - 20;
+    let items = item.repeat(room / item.len());
+    let body = match member {
+        "jwks" => format!(r#"{start}"jwks":{{"keys":[{items}0]}}}}"#),
+        _ => format!(r#"{start}"{member}":[{items}""]}}"#),
+    };
+    Reply::Respond(200, Vec::new(), body.into_bytes())
+}
+
+#[rstest]
+#[case::objects(crowded("jwks", r#"{"":0},"#))]
+#[case::numbers(crowded("jwks", "0,"))]
+#[case::strings(crowded("contacts", r#""a","#))]
+#[tokio::test]
+async fn a_document_that_takes_far_more_memory_than_its_body_is_refused(#[case] reply: Reply) {
+    let (fetcher, transport, _) = fetcher();
+    transport.serve(URL, reply);
+
+    let refused = client_name(&fetcher).await;
+
+    let why = "CIMD document has too many members to keep in memory";
+    assert_eq!(refused, Err(FetchError::new(why)));
+}
+
+#[tokio::test]
+async fn a_long_validator_is_not_kept() {
+    let (fetcher, transport, _) = fetcher();
+    let etag = "e".repeat(1025);
+    let reply = Reply::json(
+        &document(),
+        &[("etag", &etag), ("cache-control", "no-cache")],
+    );
+    transport.serve(URL, reply);
+
+    client_name(&fetcher).await.unwrap();
+    client_name(&fetcher).await.unwrap();
+
+    assert_eq!(
+        transport.requests(),
+        [request(&[], &[200]), request(&[], &[200])]
+    );
+}
+
+#[tokio::test]
+async fn an_expired_failure_is_dropped_before_the_cache_is_full() {
+    let (fetcher, transport, clock) = fetcher();
+    let gone = "https://gone.example.org/c.json";
+    let why = "x".repeat(10_000);
+    transport.serve(gone, Reply::Fail(ssrf::Error::Fetch(why)));
+    transport.serve(URL, Reply::json(&document(), &[]));
+
+    let failed = fetcher.fetch(gone).await.unwrap_err();
+    clock.advance(30.0);
+    client_name(&fetcher).await.unwrap();
+
+    assert_eq!(failed.to_string().len(), 259);
+    assert!(fetcher.cached(gone).is_none());
 }
