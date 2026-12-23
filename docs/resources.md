@@ -245,7 +245,7 @@ directory through a link: neither `recursive()`, nor `**`, nor a pattern
 that names the link, such as `linked/*`, lists the files behind it. A link
 to a file is listed. Python's `glob` differs in one case: it follows a link
 that a pattern names, though not one that `**` reaches. A listing leaves out
-a subdirectory it cannot read.
+a subdirectory it cannot read. It stops early when its request is cancelled.
 
 ```rust
 use fastmcp::{FastMCP, client::Client, resources::{DirectoryListing, Resource}};

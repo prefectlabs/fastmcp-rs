@@ -30,6 +30,11 @@ pub(super) struct Shape {
     pub(super) to_parent: BTreeMap<String, String>,
     /// The new names of the arguments clients must give.
     pub(super) required: BTreeSet<String>,
+    /// The defaults the config gives the arguments clients see, by their
+    /// new names.
+    pub(super) defaults: JsonObject,
+    /// Whether the config gives an argument that clients see a type.
+    pub(super) retyped: bool,
     /// The hidden arguments that get a value of the transform's, by their
     /// names in the tool.
     pub(super) hidden: BTreeMap<String, ArgTransform>,
@@ -82,6 +87,8 @@ impl Shape {
             }),
             to_parent: BTreeMap::new(),
             required: BTreeSet::new(),
+            defaults: JsonObject::new(),
+            retyped: false,
             hidden: BTreeMap::new(),
         };
         let mut new_properties = JsonObject::new();
@@ -113,6 +120,10 @@ impl Shape {
             if required {
                 shape.required.insert(name.clone());
             }
+            if let Some(default) = &arg.default {
+                shape.defaults.insert(name.clone(), default.clone());
+            }
+            shape.retyped |= arg.schema.is_some();
             shape.to_parent.insert(name, old.clone());
         }
         if !duplicates.is_empty() {

@@ -37,6 +37,7 @@ mod card;
 mod limits;
 mod notify;
 mod routes;
+mod slow;
 
 #[derive(Deserialize, JsonSchema)]
 struct Numbers {

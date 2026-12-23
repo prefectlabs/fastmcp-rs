@@ -127,17 +127,9 @@ fn renamed(error: RequestError, shape: &Shape) -> RequestError {
     }
 }
 
-/// Answers a call of the changed tool: checks the client's arguments
-/// against the changed schema and fills in their defaults, then runs
-/// `function`, or forwards them when there is none.
-pub(super) async fn run(
-    shape: Arc<Shape>,
-    function: Option<ToolFn>,
-    parent: ServedTool,
-    params: CallToolRequestParams,
-    ctx: Context,
-) -> Result<CallToolResponse, RequestError> {
-    let mut arguments = params.arguments.clone().unwrap_or_default();
+/// Fills in the changed schema's defaults and checks `arguments` against
+/// it.
+fn validate(shape: &Shape, arguments: &mut JsonObject) -> Result<(), RequestError> {
     let schema = &shape.definition.input_schema;
     let properties = schema.get("properties").and_then(Value::as_object);
     for (name, property) in properties.into_iter().flatten() {
@@ -148,9 +140,35 @@ pub(super) async fn run(
             arguments.insert(name.clone(), default.clone());
         }
     }
-    checked(&shape, &arguments)?;
-    if let Some(reason) = crate::tools::args::mismatch(&Value::Object(arguments.clone()), schema) {
-        return Err(RequestError::new(format!("invalid arguments: {reason}")));
+    checked(shape, arguments)?;
+    match crate::tools::args::mismatch(&Value::Object(arguments.clone()), schema) {
+        Some(reason) => Err(RequestError::new(format!("invalid arguments: {reason}"))),
+        None => Ok(()),
+    }
+}
+
+/// Answers a call of the changed tool: checks the client's arguments
+/// against the changed schema and fills in their defaults, then runs
+/// `function`, or forwards them when there is none.
+///
+/// A proxied tool's arguments are forwarded as they came, with only the
+/// config's own defaults, unless there is a function or the config gives
+/// one a type: the backend decides what it accepts.  Forwarding them still
+/// refuses an argument that is unknown or missing.
+pub(super) async fn run(
+    shape: Arc<Shape>,
+    function: Option<ToolFn>,
+    parent: ServedTool,
+    params: CallToolRequestParams,
+    ctx: Context,
+) -> Result<CallToolResponse, RequestError> {
+    let mut arguments = params.arguments.clone().unwrap_or_default();
+    if function.is_none() && !shape.retyped && parent.proxied(&ctx).await {
+        for (name, default) in &shape.defaults {
+            arguments.entry(name).or_insert_with(|| default.clone());
+        }
+    } else {
+        validate(&shape, &mut arguments)?;
     }
     let suppress_structured = shape.suppress_structured;
     let forward = Forward {

@@ -1,12 +1,13 @@
-use super::Result;
+use super::{Result, wire::Progress};
 use crate::{
-    Context,
+    Context, ProtocolError,
     client::{Client, ClientError},
     elicitation::{self, InputRequired},
     middleware::RequestError,
     protocol as p,
 };
 use rmcp::service::{PeerRequestOptions, ServiceError};
+use std::sync::Arc;
 
 pub(super) fn failed() -> RequestError {
     std::io::Error::other("Backend request failed").into()
@@ -46,15 +47,50 @@ pub(super) fn metadata(ctx: &Context) -> p::RequestMetaObject {
     meta
 }
 
+/// Why a request to the backend failed.
+#[derive(Debug)]
+pub(super) struct Failure {
+    pub(super) error: RequestError,
+    /// The backend cannot have read the request, so sending it again does
+    /// not repeat it.
+    pub(super) never_arrived: bool,
+    /// The connection to the backend ended before the answer.
+    pub(super) disconnected: bool,
+    /// Keeps the connection busy until the failure is dealt with, so that
+    /// no other request takes the exit that this one died with for an idle
+    /// one.
+    #[expect(dead_code, reason = "held, not read")]
+    pub(super) request: Option<Arc<Progress>>,
+}
+
+impl From<RequestError> for Failure {
+    fn from(error: RequestError) -> Self {
+        Self {
+            error,
+            never_arrived: false,
+            disconnected: false,
+            request: None,
+        }
+    }
+}
+
+impl From<Failure> for RequestError {
+    fn from(failure: Failure) -> Self {
+        failure.error
+    }
+}
+
 pub(super) async fn send(
     client: &Client,
     ctx: &Context,
-    request: p::ClientRequest,
-) -> Result<p::ServerResult> {
+    mut request: p::ClientRequest,
+) -> std::result::Result<p::ServerResult, Failure> {
     let tool = matches!(request, p::ClientRequest::CallToolRequest(_));
     let options = PeerRequestOptions::no_options().with_meta(metadata(ctx));
+    let progress = client.connection().handlers.relay.follow(&mut request);
     let mut events = client.connection().handlers.relay.listen();
-    let response = client.connection().request(async {
+    let mut disconnected = false;
+    let exchange = async {
         let mut handle = client
             .peer()
             .send_cancellable_request(request, options)
@@ -69,21 +105,47 @@ pub(super) async fn send(
             () = events.relay(ctx, &handle.progress_token) => handle.await_response().await,
             result = &mut handle.rx => result.map_err(|_|ServiceError::TransportClosed)?,
         }
+    };
+    let response = client.connection().request(async {
+        let result = exchange.await;
+        // Another failure, such as a response over the size limit, leaves
+        // the connection open.
+        disconnected = matches!(
+            result,
+            Err(ServiceError::TransportClosed | ServiceError::TransportSend(_))
+        );
+        result
     });
-    response.await.map_err(|error| match error {
-        ClientError::Protocol(error) if tool && error.code() != -32021 => {
-            let message = format!(
-                "Error calling tool '{}': {}",
-                ctx.component(),
-                error.message()
-            );
-            std::io::Error::other(message).into()
-        }
-        ClientError::Protocol(error) if !ctx.mask_error_details() || error.code() == -32021 => {
-            RequestError::protocol(error)
-        }
-        _ => failed(),
-    })
+    let response = response.await;
+    if matches!(response, Ok(_) | Err(ClientError::Protocol(_))) {
+        events.answered();
+    }
+    match response {
+        Ok(result) => Ok(result),
+        Err(ClientError::Protocol(error)) => Err(refused(ctx, tool, error).into()),
+        Err(_) => Err(Failure {
+            error: failed(),
+            never_arrived: !ctx.is_cancelled() && progress.never_arrived().await,
+            disconnected: disconnected && !ctx.is_cancelled(),
+            request: Some(progress),
+        }),
+    }
+}
+
+/// The error for a request that the backend answered with `error`.
+fn refused(ctx: &Context, tool: bool, error: ProtocolError) -> RequestError {
+    if tool && error.code() != -32021 {
+        let message = format!(
+            "Error calling tool '{}': {}",
+            ctx.component(),
+            error.message()
+        );
+        std::io::Error::other(message).into()
+    } else if !ctx.mask_error_details() || error.code() == -32021 {
+        RequestError::protocol(error)
+    } else {
+        failed()
+    }
 }
 
 // The backend owns its opaque state. Wrapping it in the front's sealed

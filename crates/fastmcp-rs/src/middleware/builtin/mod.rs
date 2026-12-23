@@ -55,6 +55,16 @@ pub(crate) use self::{
 };
 use crate::{Context, middleware::RequestError};
 
+/// The level of a failed request's message: `ERROR`, or `INFO` when the
+/// caller gave up on it.
+fn failure_level(ctx: Option<&Context>) -> Level {
+    if ctx.is_some_and(Context::caller_gave_up) {
+        Level::INFO
+    } else {
+        Level::ERROR
+    }
+}
+
 /// Writes `text` as a `tracing` event at `level`.
 fn emit(level: Level, text: &str) {
     const TARGET: &str = "fastmcp::middleware";

@@ -5,7 +5,7 @@ use std::{sync::Arc, time::Instant};
 use serde_json::Value;
 use tracing::Level;
 
-use super::{emit, loggable};
+use super::{emit, failure_level, loggable};
 use crate::middleware::{Message, MessageNext, Middleware, Reply, RequestError};
 
 /// How many characters of a payload [`LoggingMiddleware`] logs by default,
@@ -87,7 +87,7 @@ impl MessageLogger {
             Err(error) => {
                 let text = loggable(ctx.as_ref(), error, self.error_details);
                 fields.push(("error", Field::str(text)));
-                emit(Level::ERROR, &self.format(&fields));
+                emit(failure_level(ctx.as_ref()), &self.format(&fields));
             }
         }
         reply
@@ -203,7 +203,8 @@ macro_rules! logging_options {
     ($name:ident) => {
         impl $name {
             /// The level of every message except an error, which logs at
-            /// `ERROR`.  The default is `INFO`.
+            /// `ERROR`, or at `INFO` when the caller cancelled the request.
+            /// The default is `INFO`.
             #[must_use]
             pub fn level(mut self, level: Level) -> Self {
                 self.0.level = level;

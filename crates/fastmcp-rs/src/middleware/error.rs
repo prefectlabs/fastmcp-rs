@@ -95,7 +95,8 @@ impl RequestError {
     /// The `tools/call` response the client receives for this error, as the
     /// server sends it at the end of a request: a protocol error as it is,
     /// and anything else as a result with `isError: true`.  The text of an
-    /// unexpected error is logged at warn level, and hidden when the
+    /// unexpected error is logged at warn level, or at info level when the
+    /// caller cancelled the request, and hidden when the
     /// server of `ctx` sets
     /// [`mask_error_details`](crate::FastMCP::mask_error_details).
     ///
@@ -107,7 +108,8 @@ impl RequestError {
     ///
     /// Returns the protocol error, when the error is one.
     pub fn into_tool_response(self, ctx: &Context) -> Result<CallToolResponse, ProtocolError> {
-        self.tool_response(ctx.mask_error_details(), ctx.component())
+        self.after_caller(ctx, Subject::Tool)
+            .tool_response(ctx.mask_error_details(), ctx.component())
     }
 
     /// [`into_tool_response`](Self::into_tool_response), with the server's
@@ -123,6 +125,24 @@ impl RequestError {
             Kind::Unexpected(error) => Subject::Tool.unexpected(&*error, mask, name),
         };
         Ok(CallToolResult::error(vec![ContentBlock::text(text)]).into())
+    }
+
+    /// This error as the outcome of a request about `subject` that `ctx`
+    /// served.  When the caller gave up, an unexpected error is logged here
+    /// at info level, and becomes the text the client would have received,
+    /// so that nothing logs it as a failure of the server.
+    pub(crate) fn after_caller(self, ctx: &Context, subject: Subject) -> Self {
+        match self.kind {
+            Kind::Unexpected(error) if ctx.caller_gave_up() => {
+                tracing::info!(%error, "a request failed after its caller cancelled it");
+                Self::new(if ctx.mask_error_details() {
+                    subject.masked(ctx.component())
+                } else {
+                    error.to_string()
+                })
+            }
+            kind => Self { kind },
+        }
     }
 
     /// The JSON-RPC error the client receives for a request about

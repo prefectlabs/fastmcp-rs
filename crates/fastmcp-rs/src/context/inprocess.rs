@@ -144,8 +144,18 @@ impl Context {
             Err(error) if error.cause().is_some() && self.mask_error_details() => error,
             outcome => return outcome,
         };
-        tracing::warn!(%error, "an in-process call failed with an unexpected error");
+        self.log_in_process_failure(&error);
         Err(RequestError::new(masked()))
+    }
+
+    /// Logs an unexpected error of an in-process call, which the calling
+    /// handler may not pass on.
+    pub(crate) fn log_in_process_failure(&self, error: &RequestError) {
+        if self.caller_gave_up() {
+            tracing::info!(%error, "an in-process call failed after its caller cancelled it");
+        } else {
+            tracing::warn!(%error, "an in-process call failed with an unexpected error");
+        }
     }
 
     /// Runs `operation` through this server's middleware as a nested

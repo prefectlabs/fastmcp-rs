@@ -50,10 +50,20 @@ let gateway = FastMCP::new("gateway")
 A `std::process::Command` works directly as a target. The first request
 that needs the program starts it, so discovering the gateway does not
 wait for a child process. The proxy shares that process until shutdown
-and restarts it on demand if it exits. Startup times out after one minute
-by default. After a failed start the next attempt is delayed by 100 ms,
-doubling on each failure up to 30 seconds. Requests during that interval
-fail immediately. Shutdown cancels a pending start.
+and restarts it on demand if it exits, so the next request succeeds. A
+request that was on its way when the program exited is sent to the new one
+only if none of it reached the old one: it was not written yet, or it is
+short enough that a pipe takes all of it or none, 4,096 bytes on Linux and
+512 on other Unix systems. Any other fails, because the program may have
+acted on it. A list whose first page was asked for is not started again. Startup times out after one minute
+by default. Shutdown cancels a pending start.
+
+A program that fails to start, or exits during a request or before it has
+answered one, is started again at once the first time. While it keeps
+failing, the proxy waits longer before each new start, from 100 milliseconds
+up to 30 seconds, and a request that arrives during that wait fails at once.
+A request that succeeds ends the wait. An exit while the program is idle,
+after it has answered a request, does not count as a failure.
 
 The child receives the program's arguments, working directory and
 explicit environment entries. On Unix it also inherits `HOME`, `LOGNAME`,
@@ -92,6 +102,12 @@ event at 1 MiB. A supplied client uses its own transport settings.
 
 ## What clients see
 
+A tool's arguments reach the backend as the client sent them, and its result
+comes back as the backend sent it. The proxy checks neither against the
+tool's schemas and fills in no defaults, as in Python FastMCP: the backend
+checks its own arguments, and the client the result. One value changes: an
+integer outside the 64-bit range becomes the nearest `f64`.
+
 Each explicit list reads the backend. A lookup reuses the last list of
 that kind for five minutes when the caller's transport, verified token,
 headers and forwarded metadata match. Set `cache_ttl(Duration::ZERO)` to
@@ -111,8 +127,10 @@ The proxy considers the first 1,000 skills with a total budget of 64 MiB.
 Each skill is limited to 512 files and 16 MiB.
 
 Progress follows the request's token. Logs from shared connections have
-no token, so the proxy drops ambiguous logs while requests overlap,
-including background refreshes.
+no token, so the proxy forwards one only while exactly one request is in
+progress on the connection, background refreshes included, and drops it
+otherwise. After a caller cancels a request the program may still log for
+it, so logs are dropped until a request that began later has its answer.
 
 Input requests go back to the front client. The gateway wraps the
 backend's opaque state in its own [sealed state](elicitation.md), binding

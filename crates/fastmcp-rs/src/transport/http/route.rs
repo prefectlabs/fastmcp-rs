@@ -7,6 +7,7 @@ use std::{
     convert::Infallible,
     sync::Arc,
     task::{Context as TaskContext, Poll},
+    time::Duration,
 };
 
 use axum::{
@@ -19,7 +20,7 @@ use axum::{
 };
 use futures::{FutureExt, future::BoxFuture};
 
-use super::{check, guard::Guard, refusal};
+use super::{check, guard::Guard, patience::timely, refusal};
 use crate::{
     Error, FastMCP,
     auth::AuthRoute,
@@ -143,12 +144,11 @@ impl Routes {
         guard: Option<Guard>,
     ) -> Result<Self, Error> {
         let guard = guard.map(Arc::new);
-        let limit = config.max_request_body_bytes;
         let auth: HashMap<_, _> = server
             .provider_routes(&config.path)?
             .iter()
             .map(|route| (route.path().to_owned(), Route::from(route)))
-            .map(|(path, route)| (path, GuardedRoute::new(route, guard.clone(), limit)))
+            .map(|(path, route)| (path, GuardedRoute::new(route, guard.clone(), config)))
             .collect();
         let mut reserved = vec![route_key(&config.path).to_owned()];
         reserved.extend(
@@ -177,7 +177,7 @@ impl Routes {
             if !seen.insert(route_key(&route.path)) {
                 return Err(refuse("two routes have this path"));
             }
-            let guarded = GuardedRoute::new(route.clone(), guard.clone(), limit);
+            let guarded = GuardedRoute::new(route.clone(), guard.clone(), config);
             custom.insert(route.path.clone(), guarded);
         }
         Ok(Self {
@@ -214,16 +214,20 @@ pub(super) struct GuardedRoute {
     handler: MethodRouter,
     public: bool,
     guard: Option<Arc<Guard>>,
+    body_timeout: Duration,
 }
 
 impl GuardedRoute {
-    /// `route` behind `guard`, with a body limit of `limit` bytes for the
-    /// handlers that read the body through an extractor.
-    fn new(route: Route, guard: Option<Arc<Guard>>, limit: usize) -> Self {
+    /// `route` behind `guard`, with `config`'s limit on the bytes of a body
+    /// for the handlers that read one through an extractor, and its limit
+    /// on how long a body may take to arrive.
+    fn new(route: Route, guard: Option<Arc<Guard>>, config: &HttpConfig) -> Self {
+        let limit = DefaultBodyLimit::max(config.max_request_body_bytes);
         Self {
-            handler: route.handler.layer(DefaultBodyLimit::max(limit)),
+            handler: route.handler.layer(limit),
             public: route.public,
             guard,
+            body_timeout: config.request_body_timeout,
         }
     }
 
@@ -240,6 +244,7 @@ impl GuardedRoute {
         if let Some((status, reason)) = guard.and_then(|guard| check(guard, &request, rule)) {
             return refusal(status, reason).into_response();
         }
+        let request = request.map(|body| timely(body, self.body_timeout));
         // A method router is always ready, so it is called without waiting.
         let response = tower_service::Service::call(&mut self.handler, request).await;
         response.unwrap_or_else(|never| match never {})

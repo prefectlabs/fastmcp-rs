@@ -175,8 +175,10 @@ impl<P: Provider> Transformed<P> {
 
 /// The provider's tool `tool`, called through the provider.
 fn tool_of<P: Provider>(provider: &Arc<P>, tool: Tool) -> Served<ToolKind> {
+    let asked = Arc::clone(provider);
     let provider = Arc::clone(provider);
     let name = tool.name.to_string();
+    let target = name.clone();
     let call = move |params: CallToolRequestParams, ctx| {
         let provider = Arc::clone(&provider);
         async move {
@@ -185,7 +187,12 @@ fn tool_of<P: Provider>(provider: &Arc<P>, tool: Tool) -> Served<ToolKind> {
         }
         .boxed()
     };
-    Served::below(tool, AuthChecks::default(), &name, Arc::new(call)).called_as(&name)
+    let mut served = Served::below(tool, AuthChecks::default(), &name, Arc::new(call));
+    served.proxied = Some(Arc::new(move |ctx| {
+        let (asked, name) = (Arc::clone(&asked), name.clone());
+        async move { asked.proxies_tool(&name, &ctx).await }.boxed()
+    }));
+    served.called_as(&target)
 }
 
 /// The provider's fixed resource `resource`, read through the provider.
@@ -257,6 +264,14 @@ impl<P: Provider> Provider for Transformed<P> {
     async fn tool_task_config(&self, name: &str, ctx: &Context) -> Option<TaskConfig> {
         let tool = self.tool(name, ctx).await.ok()??;
         self.task_for(&tool, ctx).await
+    }
+
+    async fn proxies_tool(&self, name: &str, ctx: &Context) -> bool {
+        let found = self.tool(name, ctx).await;
+        let asked = (found.ok().flatten()).map(|tool| async move { tool.proxied(ctx).await });
+        futures::future::OptionFuture::from(asked)
+            .await
+            .unwrap_or_default()
     }
 
     async fn call_tool(

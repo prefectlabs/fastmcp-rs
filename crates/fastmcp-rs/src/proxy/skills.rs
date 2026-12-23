@@ -1,4 +1,4 @@
-use super::{ProxyProvider, forward, lists::caller};
+use super::{ProxyProvider, lists::caller};
 use crate::{
     Context,
     client::{
@@ -80,7 +80,7 @@ impl ProxyProvider {
                 skill.clone()
             } else {
                 let client = self.client(ctx).await.map_err(|error| error.to_string())?;
-                let Ok(skill) = read(&client, ctx, &entry, &mut remaining).await else {
+                let Ok(skill) = self.read(&client, ctx, &entry, &mut remaining).await else {
                     continue;
                 };
                 skill
@@ -99,6 +99,38 @@ impl ProxyProvider {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(next));
         Ok(skills)
     }
+
+    async fn read(
+        &self,
+        client: &Arc<Client>,
+        ctx: &Context,
+        entry: &p::Skill,
+        remaining: &mut u64,
+    ) -> Result<Skill, LoadError> {
+        let mut contents = BTreeMap::new();
+        let limits = Limits {
+            bytes: (*remaining).min(Limits::DEFAULT.bytes),
+            ..Limits::DEFAULT
+        };
+        let files = checked_files(&entry.uri, entry, limits)?;
+        for (path, resource) in files {
+            *remaining -= resource.size;
+            let params = p::ReadResourceRequestParams::new(resource.uri.clone());
+            let request =
+                p::ClientRequest::ReadResourceRequest(p::ReadResourceRequest::new(params));
+            let result = self
+                .send_on(client, ctx, request)
+                .await
+                .map_err(|error| error.to_string())?;
+            let bytes = file_bytes(&resource.uri, skill_contents(result)?)?;
+            // A dishonest size must not leave the next entry a larger budget.
+            *remaining =
+                remaining.saturating_sub((bytes.len() as u64).saturating_sub(resource.size));
+            resource.verify(&bytes)?;
+            contents.insert(path, bytes);
+        }
+        Ok(matching(Skill::from_files(contents)?, entry)?)
+    }
 }
 
 fn path(entry: &p::Skill) -> Option<String> {
@@ -108,34 +140,6 @@ fn path(entry: &p::Skill) -> Option<String> {
         .strip_prefix("skill://")?
         .strip_suffix("/SKILL.md")?;
     wire::unquote(path)
-}
-
-async fn read(
-    client: &Client,
-    ctx: &Context,
-    entry: &p::Skill,
-    remaining: &mut u64,
-) -> Result<Skill, LoadError> {
-    let mut contents = BTreeMap::new();
-    let limits = Limits {
-        bytes: (*remaining).min(Limits::DEFAULT.bytes),
-        ..Limits::DEFAULT
-    };
-    let files = checked_files(&entry.uri, entry, limits)?;
-    for (path, resource) in files {
-        *remaining -= resource.size;
-        let params = p::ReadResourceRequestParams::new(resource.uri.clone());
-        let request = p::ClientRequest::ReadResourceRequest(p::ReadResourceRequest::new(params));
-        let result = forward::send(client, ctx, request)
-            .await
-            .map_err(|error| error.to_string())?;
-        let bytes = file_bytes(&resource.uri, skill_contents(result)?)?;
-        // A dishonest size must not leave the next entry a larger budget.
-        *remaining = remaining.saturating_sub((bytes.len() as u64).saturating_sub(resource.size));
-        resource.verify(&bytes)?;
-        contents.insert(path, bytes);
-    }
-    Ok(matching(Skill::from_files(contents)?, entry)?)
 }
 
 fn skill_contents(result: p::ServerResult) -> Result<Vec<p::ResourceContents>, LoadError> {

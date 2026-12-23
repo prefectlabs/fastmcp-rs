@@ -22,7 +22,7 @@ pub(in crate::transforms) async fn call<O: Hooked>(
 ) -> Result<O::Output, RequestError> {
     match ctx.call(operation).await {
         Err(error) if error.cause().is_some() => {
-            tracing::warn!(%error, "an in-process call failed with an unexpected error");
+            ctx.log_in_process_failure(&error);
             if ctx.mask_error_details() {
                 Err(RequestError::new(context()))
             } else {

@@ -490,6 +490,15 @@ impl Context {
             || self.expired.is_cancelled()
     }
 
+    /// Whether the caller cancelled this request or hung up, and nothing on
+    /// the server's side ended it: a failure is then no fault of the
+    /// server's.
+    pub(crate) fn caller_gave_up(&self) -> bool {
+        self.request_token().is_cancelled()
+            && !self.inner.shutdown.is_cancelled()
+            && !self.expired.is_cancelled()
+    }
+
     /// Waits until the client cancels this request, the connection closes,
     /// the server starts to shut down, or a time limit ends this call.  For
     /// a detached context, until the token it was made with is cancelled.

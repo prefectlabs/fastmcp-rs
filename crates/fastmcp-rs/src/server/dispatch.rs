@@ -132,6 +132,7 @@ impl Handler {
             };
             let mask = ctx.mask_error_details();
             let tool = telemetry::tool_failure(outcome.as_ref().err(), mask, ctx.component());
+            let outcome = outcome.map_err(|error| error.after_caller(&ctx, O::SUBJECT));
             let output = O::settle(outcome, mask, ctx.component()).and_then(|output| {
                 O::page(output, cursor.as_deref(), &ctx.server().read().options)
             });

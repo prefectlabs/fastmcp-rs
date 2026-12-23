@@ -485,7 +485,8 @@ The endpoint reads at most 4 MiB of request body and answers a larger one
 with 413 Payload Too Large. `HttpConfig::max_request_body_bytes` changes the
 limit. Handlers of custom routes and of an auth provider's routes get the
 same limit when they read the body with an axum extractor such as `Bytes`, which rejects a larger body with
-413; a handler that reads `Request::body` itself sets its own.
+413; a handler that reads `Request::body` itself sets its own. The routes of
+`fastmcp-rs-oauth` read at most 64 KiB, whatever this limit allows.
 
 ```rust
 use fastmcp::transport::HttpConfig;
@@ -494,6 +495,39 @@ fn main() {
     let _config = HttpConfig::default().max_request_body_bytes(1024 * 1024);
 }
 ```
+
+### Request timeouts
+
+A client has 10 seconds to send a request's headers to `run_http` or
+`serve_http`, and then 30 seconds to send its body, so a client that never
+finishes one cannot hold the connection and what the server has read. Late
+headers close the connection. The endpoint and the routes of
+`fastmcp-rs-oauth` answer a late body with 408 Request Timeout; the handler
+of a custom route gets an error when it reads one, and the `Bytes`
+extractor answers that with 400. The time ends with the body, so it cuts off
+neither a slow tool call nor an open `subscriptions/listen` stream. A
+connection with no request in progress stays open for 620 seconds, longer
+than load balancers keep one.
+
+`HttpConfig::request_body_timeout` changes the time for a body, and panics
+when it is zero. Raise it when you raise `max_request_body_bytes`:
+
+```rust
+use std::time::Duration;
+
+use fastmcp::transport::HttpConfig;
+
+fn main() {
+    let _config = HttpConfig::default()
+        .max_request_body_bytes(64 * 1024 * 1024)
+        .request_body_timeout(Duration::from_secs(300));
+}
+```
+
+`http_service_with`, `custom_routes`, and `auth_routes` apply the time for a
+body in an application that serves them itself. The time for headers is then
+the application's to set, on the server it runs: `axum::serve` sets none,
+and hyper's `http1::Builder::header_read_timeout` does.
 
 ### Host and Origin checks
 

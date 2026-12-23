@@ -9,7 +9,9 @@ mod url;
 pub use url::ProxyUrl;
 mod forward;
 mod relay;
+mod wire;
 pub(crate) use relay::Relay;
+pub(crate) use wire::Observed;
 mod lists;
 mod skills;
 #[cfg(test)]
@@ -119,6 +121,76 @@ impl ProxyProvider {
         }
     }
 
+    async fn send(&self, ctx: &Context, request: p::ClientRequest) -> Result<p::ServerResult> {
+        let client = self.client(ctx).await?;
+        self.send_on(&client, ctx, request).await
+    }
+
+    /// Sends `request` on `client`, or on the client of a new program when
+    /// this one's had exited before it got the request.
+    async fn send_on(
+        &self,
+        client: &Arc<Client>,
+        ctx: &Context,
+        request: p::ClientRequest,
+    ) -> Result<p::ServerResult> {
+        self.attempt(client, ctx, |client| {
+            let request = request.clone();
+            async move { forward::send(&client, ctx, request).await }
+        })
+        .await
+    }
+
+    /// Runs `op` on `client`, and once more on the client of a new program
+    /// when this one's had exited before it got the request.
+    async fn attempt<T, F>(
+        &self,
+        client: &Arc<Client>,
+        ctx: &Context,
+        op: impl Fn(Arc<Client>) -> F,
+    ) -> Result<T>
+    where
+        F: Future<Output = std::result::Result<T, forward::Failure>>,
+    {
+        let outcome = self.tried(client, &op).await;
+        let failure = match outcome {
+            Ok(result) => return Ok(result),
+            Err(failure) => failure,
+        };
+        let client = self.replacement(ctx, failure).await?;
+        Ok(self.tried(&client, &op).await?)
+    }
+
+    /// Runs `op` on `client` and counts how it ended.
+    async fn tried<T, F>(
+        &self,
+        client: &Arc<Client>,
+        op: &impl Fn(Arc<Client>) -> F,
+    ) -> std::result::Result<T, forward::Failure>
+    where
+        F: Future<Output = std::result::Result<T, forward::Failure>>,
+    {
+        let outcome = op(client.clone()).await;
+        self.ended(client, outcome.as_ref().err());
+        outcome
+    }
+
+    fn ended(&self, client: &Arc<Client>, failure: Option<&forward::Failure>) {
+        if let Target::Command(command) = &self.inner.target.0 {
+            command.ended(client, failure);
+        }
+    }
+
+    /// A connection to try again on after `failure`, or its error when the
+    /// backend may have acted on the request. A program that keeps failing
+    /// is not started again before its delay has passed.
+    async fn replacement(&self, ctx: &Context, failure: forward::Failure) -> Result<Arc<Client>> {
+        match &self.inner.target.0 {
+            Target::Command(_) if failure.never_arrived => self.client(ctx).await,
+            _ => Err(failure.error),
+        }
+    }
+
     async fn list<T: List>(&self, cache: &Cache<T>, ctx: &Context) -> Result<Vec<T>> {
         cache.list(self, ctx).await
     }
@@ -138,6 +210,11 @@ impl Provider for ProxyProvider {
 
     async fn list_tools(&self, ctx: &Context) -> Result<Vec<p::Tool>> {
         self.list(&self.inner.lists.tools, ctx).await
+    }
+
+    /// The backend checks the arguments of every tool here.
+    fn proxies_tool(&self, _: &str, _: &Context) -> impl Future<Output = bool> + Send {
+        std::future::ready(true)
     }
 
     async fn list_resources(&self, ctx: &Context) -> Result<Vec<p::Resource>> {
@@ -160,8 +237,7 @@ impl Provider for ProxyProvider {
         params.meta = None;
         params.request_state = forward::open(&ctx)?;
         let request = p::ClientRequest::CallToolRequest(p::CallToolRequest::new(params));
-        let client = self.client(&ctx).await?;
-        forward::call(&ctx, forward::send(&client, &ctx, request).await?).map(Some)
+        forward::call(&ctx, self.send(&ctx, request).await?).map(Some)
     }
 
     async fn read_resource(
@@ -172,8 +248,7 @@ impl Provider for ProxyProvider {
         params.meta = None;
         params.request_state = forward::open(&ctx)?;
         let request = p::ClientRequest::ReadResourceRequest(p::ReadResourceRequest::new(params));
-        let client = self.client(&ctx).await?;
-        forward::read(&ctx, forward::send(&client, &ctx, request).await?).map(Some)
+        forward::read(&ctx, self.send(&ctx, request).await?).map(Some)
     }
 
     async fn render_prompt(
@@ -184,7 +259,6 @@ impl Provider for ProxyProvider {
         params.meta = None;
         params.request_state = forward::open(&ctx)?;
         let request = p::ClientRequest::GetPromptRequest(p::GetPromptRequest::new(params));
-        let client = self.client(&ctx).await?;
-        forward::render(&ctx, forward::send(&client, &ctx, request).await?).map(Some)
+        forward::render(&ctx, self.send(&ctx, request).await?).map(Some)
     }
 }

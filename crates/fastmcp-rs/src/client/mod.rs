@@ -179,6 +179,11 @@ impl Connection {
             preferred_versions: vec![ProtocolVersion::V_2026_07_28],
         };
         let handlers = options.handlers.clone();
+        // A proxy tells one caller's notifications from another's by their
+        // order on the wire, which rmcp does not keep for its handlers.
+        #[cfg(feature = "proxy")]
+        let transport =
+            crate::proxy::Observed::new(transport.into_transport(), handlers.relay.clone());
         let service = options
             .handlers
             .serve_with_lifecycle(transport, lifecycle)

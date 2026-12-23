@@ -3,7 +3,7 @@
 
 use axum::{
     body::Body,
-    http::{Method, Request, StatusCode},
+    http::{HeaderValue, Method, Request, StatusCode, header},
 };
 use rstest::rstest;
 use tower::ServiceExt;
@@ -216,27 +216,48 @@ async fn embedded_auth_routes_get_the_endpoints_checks(
     );
 }
 
-// Python's stateless app serves the endpoint for POST and DELETE alone,
-// and Starlette answers 405 for any other method before the bearer check
-// runs, so a request without a token learns nothing more than the method.
+// The token comes first whatever the method, so a client that opens with a
+// GET learns from the challenge where to get one.
 #[rstest]
-#[case::get(Method::GET)]
-#[case::head(Method::HEAD)]
-#[case::put(Method::PUT)]
-#[case::options(Method::OPTIONS)]
 #[tokio::test]
-async fn other_methods_on_the_endpoint_are_405_before_the_token_check(#[case] method: Method) {
-    let request = request(method, "/mcp", "localhost", None);
+async fn the_endpoint_checks_the_token_before_the_method(
+    #[values(
+        Method::GET,
+        Method::HEAD,
+        Method::PUT,
+        Method::PATCH,
+        Method::OPTIONS,
+        Method::DELETE
+    )]
+    method: Method,
+    #[values(
+        (None, StatusCode::UNAUTHORIZED, None, Some("Bearer scope=\"read\"")),
+        (Some("Bearer stale"), StatusCode::UNAUTHORIZED, None, Some("Bearer error=\"invalid_token\"")),
+        (Some("Bearer narrow"), StatusCode::FORBIDDEN, None, Some("Bearer error=\"insufficient_scope\"")),
+        (Some("Bearer good"), StatusCode::METHOD_NOT_ALLOWED, Some("POST"), None),
+    )]
+    case: (Option<&'static str>, StatusCode, Option<&str>, Option<&str>),
+) {
+    let (token, status, allow, challenge) = case;
+    let provider = provider()
+        .with("good", "app", &["read"])
+        .with("narrow", "app", &[])
+        .requiring(&["read"]);
+    let service = server().auth(provider).http_service().unwrap();
+    let mut request = request(method, "/mcp", "localhost", None);
+    let token = token.map(|token| (header::AUTHORIZATION, HeaderValue::from_static(token)));
+    request.headers_mut().extend(token);
 
-    assert_eq!(status(None, request).await, StatusCode::METHOD_NOT_ALLOWED);
-}
+    let response = service.oneshot(request).await.unwrap();
 
-#[rstest]
-#[case::post(Method::POST)]
-#[case::delete(Method::DELETE)]
-#[tokio::test]
-async fn post_and_delete_on_the_endpoint_need_a_token(#[case] method: Method) {
-    let request = request(method, "/mcp", "localhost", None);
-
-    assert_eq!(status(None, request).await, StatusCode::UNAUTHORIZED);
+    let sent = |name| response.headers().get(name).map(|v| v.to_str().unwrap());
+    let challenged = sent(header::WWW_AUTHENTICATE);
+    assert_eq!((response.status(), sent(header::ALLOW)), (status, allow));
+    assert_eq!(challenged.is_some(), challenge.is_some());
+    assert!(
+        challenged
+            .unwrap_or_default()
+            .starts_with(challenge.unwrap_or_default()),
+        "{challenged:?}"
+    );
 }

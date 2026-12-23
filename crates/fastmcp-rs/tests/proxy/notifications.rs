@@ -6,10 +6,13 @@ use fastmcp::{
     proxy::ProxyProvider,
     tools::Tool,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use tokio::{
-    sync::{Barrier, Notify, mpsc::unbounded_channel},
+    sync::{
+        Barrier, Notify,
+        mpsc::{UnboundedReceiver, unbounded_channel},
+    },
     time::timeout,
 };
 use tokio_util::sync::CancellationToken;
@@ -91,4 +94,48 @@ async fn cancellation_interrupts_an_outstanding_backend_request() {
         .await
         .unwrap();
     assert!(result.is_err());
+}
+
+/// A client whose log messages arrive on the receiver.
+#[expect(deprecated, reason = "logging remains supported for 2026-07-28")]
+async fn listening(gateway: &FastMCP) -> (Client, UnboundedReceiver<Value>) {
+    let (sender, logs) = unbounded_channel();
+    let client = Client::builder()
+        .on_log(move |message| sender.send(message.data["msg"].clone()).unwrap())
+        .connect(gateway)
+        .await
+        .unwrap();
+    (client, logs)
+}
+
+/// Everything `client` logged in 300 calls that name it `name`.
+async fn logged(client: Client, mut logs: UnboundedReceiver<Value>, name: &str) -> Vec<Value> {
+    for _ in 0..300 {
+        let arguments = json!({ "name": name });
+        client.call_tool("work", arguments).await.unwrap();
+    }
+    client.close().await.unwrap();
+    std::iter::from_fn(|| logs.try_recv().ok()).collect()
+}
+
+// Each call logs just before it answers, so its message and the end of its
+// request reach the proxy together while the other caller begins one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_logged_just_before_an_answer_never_reaches_another_caller() {
+    let work = |ctx: Context, params: JsonObject| async move {
+        ctx.info(params["name"].as_str().unwrap()).await;
+        "done"
+    };
+    let backend = FastMCP::new("work").tool(Tool::new("work", work));
+    let gateway = fastmcp::create_proxy(super::connect(&backend).await);
+    let (alice, for_alice) = listening(&gateway).await;
+    let (bob, for_bob) = listening(&gateway).await;
+
+    let (alice, bob) = tokio::join!(
+        tokio::spawn(logged(alice, for_alice, "Alice")),
+        tokio::spawn(logged(bob, for_bob, "Bob")),
+    );
+
+    assert!(!alice.unwrap().contains(&json!("Bob")));
+    assert!(!bob.unwrap().contains(&json!("Alice")));
 }

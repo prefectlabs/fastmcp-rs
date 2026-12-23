@@ -232,6 +232,19 @@ pub(crate) async fn found_with_task(
     None
 }
 
+/// Whether the tool `name` that a call reaches through `server`'s
+/// providers is one that a proxy forwards.
+pub(crate) async fn proxies_tool(server: &ServerHandle, name: &str, ctx: &Context) -> bool {
+    let mut proxies = false;
+    for entry in server.providers().list() {
+        if looked_up(entry, name, ctx).await.is_some() {
+            proxies = entry.provider.proxies_tool(name, ctx).await;
+            break;
+        }
+    }
+    proxies
+}
+
 /// The prompt `name` that the first of `server`'s providers whose lookup
 /// finds one serves.
 pub(crate) async fn found_prompt(

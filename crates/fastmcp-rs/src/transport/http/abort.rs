@@ -19,6 +19,8 @@ use tokio::{
 };
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
+use super::patience::{Connection, Patient};
+
 /// A [`TcpListener`] that accepts [`AbortableStream`]s.
 pub(super) struct AbortableListener {
     listener: TcpListener,
@@ -45,22 +47,27 @@ impl Listener for AbortableListener {
     }
 }
 
-/// A connection that fails once its listener's token is cancelled.
+/// A connection that fails once its listener's token is cancelled, or when
+/// its client takes too long to send a request's headers.
 pub(super) struct AbortableStream {
-    stream: TcpStream,
+    stream: Patient<TcpStream>,
     aborted: Pin<Box<WaitForCancellationFutureOwned>>,
 }
 
 impl AbortableStream {
     fn new(stream: TcpStream, abort: &CancellationToken) -> Self {
         Self {
-            stream,
+            stream: Patient::new(stream),
             aborted: Box::pin(abort.clone().cancelled_owned()),
         }
     }
 
-    pub(super) fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.stream.local_addr()
+    pub(super) fn connection(&self) -> Connection {
+        let local = self.stream.stream().local_addr();
+        Connection {
+            local: local.ok().map(|address| address.ip()),
+            requests: self.stream.requests(),
+        }
     }
 
     /// Fails, and wakes the task when the token is cancelled later.

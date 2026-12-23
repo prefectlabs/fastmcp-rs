@@ -193,8 +193,6 @@ impl ClientHandler for Handlers {
         params: ProgressNotificationParam,
         _: NotificationContext<RoleClient>,
     ) -> impl Future<Output = ()> + Send + '_ {
-        #[cfg(feature = "proxy")]
-        self.relay.progress(&params);
         if let Some(progress) = &self.progress {
             progress(params);
         }
@@ -206,8 +204,6 @@ impl ClientHandler for Handlers {
         params: LoggingMessageNotificationParam,
         _: NotificationContext<RoleClient>,
     ) -> impl Future<Output = ()> + Send + '_ {
-        #[cfg(feature = "proxy")]
-        self.relay.log(&params);
         if let Some(log) = &self.log {
             log(params);
         }

@@ -340,9 +340,14 @@ async fn unreadable_session_rules_refuse_the_header_check() {
         )
         .await
         .unwrap();
+    let (logs, _guard) = crate::server::logs::Logs::capture();
     let result = regional(s)
         .oneshot(call("deploy", "admin", "eu", "us"))
         .await
         .unwrap();
     assert_eq!(result.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let logged = "reading the caller's session rules failed".to_owned();
+    let mut events = logs.events();
+    events.retain(|(level, _)| *level == tracing::Level::ERROR);
+    assert_eq!(events, [(tracing::Level::ERROR, logged)]);
 }

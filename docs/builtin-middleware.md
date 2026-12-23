@@ -52,6 +52,9 @@ event=request_success method=tools/call source=client duration_ms=1.25
 event=request_error method=tools/call source=client duration_ms=1.25 error=...
 ```
 
+An error is logged at `ERROR` level, or at `INFO` when the caller had
+cancelled the request or hung up.
+
 `StructuredLoggingMiddleware` writes the same fields as one JSON object per
 message. Both can add the params to the start message
 (`include_payloads`, cut to 1000 characters in the text form, as Python
@@ -159,7 +162,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Error handling and retry
 
-`ErrorHandlingMiddleware` logs each error at `ERROR` level, counts it by
+`ErrorHandlingMiddleware` logs each error at `ERROR` level, or at `INFO` when
+the caller had cancelled the request or hung up, counts it by
 kind and method (`error_stats()`, capped at 1000 entries), calls an
 `on_error` callback if you set one, and turns the error into a JSON-RPC
 error with Python's codes. A JSON-RPC error stays as it is. Any other

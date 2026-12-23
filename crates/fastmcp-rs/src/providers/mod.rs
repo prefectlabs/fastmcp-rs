@@ -35,7 +35,8 @@ use futures::{FutureExt, future::BoxFuture};
 
 pub(crate) use self::dispatch::{
     call_tool, found_prompt, found_resource, found_tool, found_with_task, list_prompts,
-    list_resource_templates, list_resources, list_tools, read_resource, render_prompt,
+    list_resource_templates, list_resources, list_tools, proxies_tool, read_resource,
+    render_prompt,
 };
 #[cfg(feature = "http-server")]
 pub(crate) use self::headers::{called, called_tool};
@@ -138,6 +139,18 @@ pub trait Provider: Send + Sync + 'static {
     ) -> impl Future<Output = Option<TaskConfig>> + Send {
         let _ = (name, ctx);
         std::future::ready(Some(TaskConfig::forbidden()))
+    }
+
+    /// Whether the tool named `name` is another server's, which checks the
+    /// arguments of a call itself, as a proxied tool is.  A
+    /// [`ToolTransform`](crate::transforms::ToolTransform) then leaves the
+    /// values it does not change to that server, which may accept more than
+    /// the tool's schema says.  The default is that it is not.  A provider
+    /// that wraps another passes the question on, or the tools of a proxy
+    /// below it have their arguments checked.
+    fn proxies_tool(&self, name: &str, ctx: &Context) -> impl Future<Output = bool> + Send {
+        let _ = (name, ctx);
+        std::future::ready(false)
     }
 
     /// Every fixed resource the provider serves.
@@ -274,6 +287,7 @@ pub(crate) trait DynProvider: Send + Sync {
         name: &'a str,
         ctx: &'a Context,
     ) -> BoxFuture<'a, Option<TaskConfig>>;
+    fn proxies_tool<'a>(&'a self, name: &'a str, ctx: &'a Context) -> BoxFuture<'a, bool>;
     fn list_resources<'a>(&'a self, ctx: &'a Context) -> Answer<'a, Vec<Resource>>;
     fn list_resource_templates<'a>(&'a self, ctx: &'a Context)
     -> Answer<'a, Vec<ResourceTemplate>>;
@@ -322,6 +336,10 @@ impl<P: Provider> DynProvider for P {
         ctx: &'a Context,
     ) -> BoxFuture<'a, Option<TaskConfig>> {
         Provider::tool_task_config(self, name, ctx).boxed()
+    }
+
+    fn proxies_tool<'a>(&'a self, name: &'a str, ctx: &'a Context) -> BoxFuture<'a, bool> {
+        Provider::proxies_tool(self, name, ctx).boxed()
     }
 
     fn list_resources<'a>(&'a self, ctx: &'a Context) -> Answer<'a, Vec<Resource>> {

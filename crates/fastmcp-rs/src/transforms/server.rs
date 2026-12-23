@@ -225,7 +225,8 @@ fn tool_below(
 ) -> ServedTool {
     let server = server.clone();
     let below = definition.name.clone();
-    Served::below(
+    let (asked, name) = (server.clone(), below.clone());
+    let mut tool = Served::below(
         definition,
         auth,
         &below,
@@ -235,8 +236,16 @@ fn tool_below(
             async move { tools::serve::call_below(&server, params, ctx, Some(called), resolved).await }
                 .boxed()
         }),
-    )
-    .called_as(&below)
+    );
+    tool.proxied = Some(Arc::new(move |ctx| {
+        let (server, name) = (asked.clone(), name.clone());
+        async move {
+            let own = server.selected_tool(&name, Some(&Access::of(&ctx)));
+            own.is_none() && crate::providers::proxies_tool(&server, &name, &ctx).await
+        }
+        .boxed()
+    }));
+    tool.called_as(&below)
 }
 
 /// The server's prompts as its transforms list them.

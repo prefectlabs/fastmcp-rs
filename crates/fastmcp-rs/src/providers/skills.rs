@@ -64,7 +64,6 @@ struct Listed {
 /// The URI of every skill `child` lists through its middleware, across
 /// every page.  A failure leaves the child masked as the child masks it.
 async fn listed(child: &FastMCP, ctx: &Context) -> Result<HashSet<String>, LoadError> {
-    let mask = ctx.mask_error_details();
     let mut uris = HashSet::new();
     let mut cursor = None;
     loop {
@@ -73,7 +72,7 @@ async fn listed(child: &FastMCP, ctx: &Context) -> Result<HashSet<String>, LoadE
             params: cursor.map(|cursor: String| json!({ "cursor": cursor })),
         };
         let page = middleware::run(&child.handle(), request, ctx.clone()).await;
-        let page = page.map_err(|error| masked_for_parent(error, mask, Subject::Request, ""));
+        let page = page.map_err(|error| masked_for_parent(error, ctx, Subject::Request));
         let page: Page = serde_json::from_value(page.map_err(|error| error.to_string())?.0)?;
         uris.extend(page.skills.into_iter().map(|skill| skill.uri));
         let Some(next) = page.next_cursor else {

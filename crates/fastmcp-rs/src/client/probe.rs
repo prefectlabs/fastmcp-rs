@@ -175,6 +175,7 @@ impl ServerHandler for Probe {
                 "2026-01-01T00:00:00Z",
                 "2026-01-01T00:00:00Z",
             ))),
+            "never" => std::future::pending().await,
             "empty" => InputRequiredResult::new(None, None).into(),
             "ask_url" => ask("url", || InputRequest::Elicitation(url_elicit())),
             "announce" => {

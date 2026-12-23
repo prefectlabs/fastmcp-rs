@@ -148,6 +148,12 @@ impl Provider for Namespaced {
         self.inner.tool_task_config(inner, ctx).await
     }
 
+    async fn proxies_tool(&self, name: &str, ctx: &Context) -> bool {
+        let inner = self.namespace.inner_name(name);
+        let asked = inner.map(|inner| self.inner.proxies_tool(inner, ctx));
+        OptionFuture::from(asked).await.unwrap_or_default()
+    }
+
     async fn call_tool(
         &self,
         params: CallToolRequestParams,

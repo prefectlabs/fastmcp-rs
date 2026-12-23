@@ -1,7 +1,11 @@
-use super::{ProxyProvider, Result, forward};
+use super::{
+    ProxyProvider, Result,
+    forward::{self, Failure},
+    relay::Events,
+};
 use crate::{Context, client::Client, protocol as p};
 use sha2::{Digest, Sha256};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tokio::time::Instant;
 
 pub(super) trait List: Clone + Send + Sync + serde::Serialize {
@@ -93,6 +97,8 @@ impl<T> Default for Cache<T> {
     }
 }
 
+type Loaded<T> = std::result::Result<Vec<T>, Failure>;
+
 impl<T: List> Cache<T> {
     pub(super) async fn list(&self, provider: &ProxyProvider, ctx: &Context) -> Result<Vec<T>> {
         let key = caller(ctx);
@@ -122,7 +128,8 @@ impl<T: List> Cache<T> {
             guard.0
         };
         let client = provider.client(ctx).await?;
-        let items = Self::load(&client, Some(ctx)).await?;
+        let load = |client: Arc<Client>| async move { Self::load(&client, Some(ctx)).await };
+        let items = provider.attempt(&client, ctx, load).await?;
         let mut guard = self
             .0
             .lock()
@@ -160,16 +167,19 @@ impl<T: List> Cache<T> {
         });
     }
 
-    pub(super) async fn load(client: &Client, ctx: Option<&Context>) -> Result<Vec<T>> {
+    pub(super) async fn load(client: &Client, ctx: Option<&Context>) -> Loaded<T> {
         // A background refresh has no front context to receive its logs.
         // Count it alongside live requests so an untagged log cannot be
         // mistaken for one belonging to the only foreground listener.
-        let _background = ctx
+        let mut background = ctx
             .is_none()
             .then(|| client.connection().handlers.relay.listen());
-        tokio::time::timeout(super::LIST_TIMEOUT, Self::pages(client, ctx, 250, 10_000))
+        let pages = Self::pages(client, ctx, 250, 10_000);
+        let items = tokio::time::timeout(super::LIST_TIMEOUT, pages)
             .await
-            .map_err(|_| forward::failed())?
+            .map_err(|_| forward::failed())??;
+        background.iter_mut().for_each(Events::answered);
+        Ok(items)
     }
 
     pub(super) async fn pages(
@@ -177,31 +187,39 @@ impl<T: List> Cache<T> {
         ctx: Option<&Context>,
         max_pages: usize,
         max_items: usize,
-    ) -> Result<Vec<T>> {
+    ) -> Loaded<T> {
         let mut cursor = None;
         let mut items = Vec::new();
         let mut bytes = 0;
-        for _ in 0..max_pages {
+        for page in 0..max_pages {
             let request = T::request(p::PaginatedRequestParams::default().with_cursor(cursor));
             let response = match ctx {
-                Some(ctx) => forward::send(client, ctx, request).await?,
+                Some(ctx) => {
+                    let sent = forward::send(client, ctx, request).await;
+                    // The backend read the requests for the earlier pages,
+                    // so the list as a whole is not one it never read.
+                    sent.map_err(|failure| Failure {
+                        never_arrived: failure.never_arrived && page == 0,
+                        ..failure
+                    })?
+                }
                 None => client
                     .connection()
                     .request(client.peer().send_request(request))
                     .await
                     .map_err(|_| forward::failed())?,
             };
-            let (page, next) = T::unpack(response)?;
-            bytes += serde_json::json!(page).to_string().len();
-            items.extend(page);
+            let (listed, next) = T::unpack(response)?;
+            bytes += serde_json::json!(listed).to_string().len();
+            items.extend(listed);
             if bytes > 16 * 1024 * 1024 || items.len() > max_items {
-                return Err(forward::failed());
+                return Err(forward::failed().into());
             }
             if next.is_none() {
                 return Ok(items);
             }
             cursor = next;
         }
-        Err(forward::failed())
+        Err(forward::failed().into())
     }
 }

@@ -7,13 +7,13 @@ use std::{
 };
 
 use tracing::{
-    Event, Metadata, Subscriber,
+    Event, Level, Metadata, Subscriber,
     field::{Field, Visit},
     span,
 };
 
 #[derive(Clone, Default)]
-pub(crate) struct Logs(Arc<Mutex<Vec<String>>>);
+pub(crate) struct Logs(Arc<Mutex<Vec<(Level, String)>>>);
 
 impl Logs {
     /// Records the events on this thread until the guard drops.
@@ -31,6 +31,12 @@ impl Logs {
     }
 
     pub(crate) fn messages(&self) -> Vec<String> {
+        let events = self.events().into_iter();
+        events.map(|(_, message)| message).collect()
+    }
+
+    /// Each event's level and message.
+    pub(crate) fn events(&self) -> Vec<(Level, String)> {
         self.0.lock().unwrap().clone()
     }
 }
@@ -61,7 +67,8 @@ impl Subscriber for Logs {
     fn event(&self, event: &Event<'_>) {
         let mut message = String::new();
         event.record(&mut Message(&mut message));
-        self.0.lock().unwrap().push(message);
+        let level = *event.metadata().level();
+        self.0.lock().unwrap().push((level, message));
     }
 
     fn enter(&self, _: &span::Id) {}

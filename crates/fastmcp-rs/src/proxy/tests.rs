@@ -9,12 +9,17 @@ use super::{
 use crate::{
     Context, FastMCP,
     client::{
-        Client,
+        Client, ConnectOptions, Connection,
         probe::{self, Listen, Probe},
     },
     context::RequestSnapshot,
     providers::Provider,
     skills::SkillSource,
+};
+use rmcp::{
+    RoleClient,
+    service::{RxJsonRpcMessage, TxJsonRpcMessage},
+    transport::{IntoTransport, Transport},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -85,7 +90,7 @@ fn response_metadata_keeps_extension_keys() {
 #[expect(deprecated, reason = "logging remains supported for 2026-07-28")]
 async fn a_lagging_or_closed_relay_does_not_block_the_client() {
     let ctx = context();
-    let relay = Relay::default();
+    let relay = std::sync::Arc::new(Relay::default());
     let mut events = relay.listen();
     let token = p::ProgressToken(p::NumberOrString::Number(1));
     let notification = p::ProgressNotificationParam::new(token.clone(), 1.);
@@ -161,6 +166,66 @@ async fn listing_limits_reject_oversized_catalogs_instead_of_truncating() {
         2
     );
     client.close().await.unwrap();
+}
+
+/// A program's input that closes after the first page's request.
+struct ClosesAfterAPage<T> {
+    program: T,
+    pages: usize,
+}
+
+impl<T: Transport<RoleClient, Error = std::io::Error>> Transport<RoleClient>
+    for ClosesAfterAPage<T>
+{
+    type Error = std::io::Error;
+
+    fn send(
+        &mut self,
+        message: TxJsonRpcMessage<RoleClient>,
+    ) -> impl Future<Output = std::io::Result<()>> + Send + 'static {
+        self.pages += usize::from(serde_json::json!(message)["method"] == "tools/list");
+        let sent = (self.pages < 2).then(|| self.program.send(message));
+        async move {
+            match sent {
+                Some(sent) => sent.await,
+                None => Err(std::io::ErrorKind::BrokenPipe.into()),
+            }
+        }
+    }
+
+    fn receive(&mut self) -> impl Future<Output = Option<RxJsonRpcMessage<RoleClient>>> + Send {
+        self.program.receive()
+    }
+
+    fn close(&mut self) -> impl Future<Output = std::io::Result<()>> + Send {
+        self.program.close()
+    }
+}
+
+/// The program read the first page's request, so the list is not one that
+/// it never read, though it did not read the last request.
+#[tokio::test]
+async fn a_list_is_not_unread_once_a_page_of_it_was_asked_for() {
+    use crate::tools::Tool;
+    let backend = FastMCP::new("pages")
+        .list_page_size(1)
+        .tool(Tool::new("a", |_: Context, _: p::JsonObject| async { "a" }))
+        .tool(Tool::new("b", |_: Context, _: p::JsonObject| async { "b" }));
+    let (near, far) = tokio::io::duplex(64 * 1024);
+    let serving = tokio::spawn(async move { backend.freeze(false).unwrap().serve(far).await });
+    let transport = ClosesAfterAPage {
+        program: near.into_transport(),
+        pages: 0,
+    };
+    let connection = Connection::over(transport, ConnectOptions::default()).await;
+    let client = Client {
+        connection: connection.unwrap(),
+    };
+
+    let listed = Cache::<p::Tool>::pages(&client, Some(&context()), 250, 10).await;
+
+    assert!(!listed.unwrap_err().never_arrived);
+    serving.abort();
 }
 
 #[tokio::test]

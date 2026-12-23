@@ -163,6 +163,7 @@ async fn a_continuation_belongs_to_the_outer_name(#[case] front: fn(Client) -> F
     );
     client.close().await.unwrap();
 }
+mod arguments;
 mod catalogs;
 mod targets;
 

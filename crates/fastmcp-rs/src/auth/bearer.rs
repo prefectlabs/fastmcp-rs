@@ -52,9 +52,13 @@ impl Bearer {
         }
     }
 
-    /// The verified token of a request with `headers`, or the response that
-    /// refuses it.
-    pub(crate) async fn check(&self, headers: &HeaderMap) -> Result<AccessToken, Response> {
+    /// The verified token of a request to `route` with `headers`, or the
+    /// response that refuses it.
+    pub(crate) async fn check(
+        &self,
+        route: &str,
+        headers: &HeaderMap,
+    ) -> Result<AccessToken, Response> {
         let values = headers.get_all(header::AUTHORIZATION);
         // Per RFC 6750 section 3.1, a request with no bearer credentials
         // gets a challenge with no error, which is how a client learns that
@@ -76,7 +80,7 @@ impl Bearer {
                 return Err(self.invalid());
             }
             Err(error) => {
-                tracing::error!(%error, "bearer token verification failed");
+                tracing::error!(route, %error, "bearer token verification failed");
                 return Err(internal_error());
             }
         };

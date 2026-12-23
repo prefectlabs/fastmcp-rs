@@ -2,6 +2,7 @@
 
 mod abort;
 mod guard;
+mod patience;
 mod route;
 
 use std::{
@@ -11,6 +12,7 @@ use std::{
     net::IpAddr,
     sync::Arc,
     task::{Context as TaskContext, Poll},
+    time::Duration,
 };
 
 use axum::{
@@ -36,6 +38,7 @@ pub(crate) use self::route::{path_problem, route_key};
 use self::{
     abort::AbortableListener,
     guard::{Guard, Mode, Refusal, is_loopback},
+    patience::{Connection, LATE_BODY},
     route::Routes,
 };
 use super::{
@@ -73,6 +76,8 @@ pub struct HttpService {
     /// The most bytes of a POST body, which is read whole to see whether it
     /// is a notification.
     body_limit: usize,
+    /// How long that body may take to arrive.
+    body_timeout: Duration,
 }
 
 impl fmt::Debug for HttpService {
@@ -124,12 +129,13 @@ impl HttpService {
         if let Some(card) = card {
             return card.respond(&request);
         }
-        // Python's stateless endpoint serves POST and DELETE alone, and
-        // Starlette answers any other method with 405 before the bearer
-        // check, which the inner service does here too.
-        let served = [Method::POST, Method::DELETE].contains(request.method());
-        if let Some(bearer) = self.bearer.as_ref().filter(|_| served) {
-            match bearer.check(request.headers()).await {
+        // The token is checked for every method, and before the body is
+        // read, so a client that opens with a GET learns from the 401 where
+        // to get one.  Python answers so in its default mode; its stateless
+        // mode, which this endpoint otherwise matches, answers a method it
+        // does not serve with 405 first.
+        if let Some(bearer) = &self.bearer {
+            match bearer.check(request.uri().path(), request.headers()).await {
                 Ok(token) => drop(request.extensions_mut().insert(token)),
                 Err(response) => return response,
             }
@@ -138,15 +144,14 @@ impl HttpService {
             return self.inner.handle(request).await;
         }
         let (mut parts, body) = request.into_parts();
-        let bytes = match Limited::new(body.map_err(|error| error.to_string()), self.body_limit)
-            .collect()
-            .await
-        {
-            Ok(collected) => collected.to_bytes(),
-            Err(error) if error.is::<LengthLimitError>() => {
+        let body = Limited::new(body.map_err(|error| error.to_string()), self.body_limit);
+        let bytes = match tokio::time::timeout(self.body_timeout, body.collect()).await {
+            Ok(Ok(collected)) => collected.to_bytes(),
+            Ok(Err(error)) if error.is::<LengthLimitError>() => {
                 return refusal(StatusCode::PAYLOAD_TOO_LARGE, "Payload Too Large");
             }
-            Err(_) => return refusal(StatusCode::BAD_REQUEST, "Bad Request"),
+            Ok(Err(_)) => return refusal(StatusCode::BAD_REQUEST, "Bad Request"),
+            Err(_) => return refusal(StatusCode::REQUEST_TIMEOUT, LATE_BODY),
         };
         // rmcp answers a notification with 202 and never passes it on in
         // stateless mode, so the middleware sees it here, as Python's
@@ -159,10 +164,14 @@ impl HttpService {
         // the caller and the resolved tool definition from here.
         let token = parts.extensions.get::<crate::AccessToken>().cloned();
         let mut caller = crate::auth::Access::new(token, false);
-        let Ok(scope) =
-            crate::sessions::Scope::headers(&self.frozen.server, &mut parts, &bytes).await
-        else {
-            return refusal(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error");
+        let scope = crate::sessions::Scope::headers(&self.frozen.server, &mut parts, &bytes).await;
+        let scope = match scope {
+            Ok(scope) => scope,
+            Err(error) => {
+                let route = parts.uri.path();
+                tracing::error!(route, %error, "reading the caller's session rules failed");
+                return refusal(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error");
+            }
         };
         scope
             .run(Box::pin(async {
@@ -256,9 +265,9 @@ where
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LocalAddress(pub Option<IpAddr>);
 
-impl Connected<IncomingStream<'_, AbortableListener>> for LocalAddress {
+impl Connected<IncomingStream<'_, AbortableListener>> for Connection {
     fn connect_info(stream: IncomingStream<'_, AbortableListener>) -> Self {
-        Self(stream.io().local_addr().ok().map(|address| address.ip()))
+        stream.io().connection()
     }
 }
 
@@ -404,6 +413,7 @@ impl FastMCP {
             card,
             frozen: notifier,
             body_limit: http.max_request_body_bytes,
+            body_timeout: http.request_body_timeout,
         })
     }
 
@@ -479,14 +489,23 @@ impl FastMCP {
         let timeout = config.shutdown_timeout;
         let path: Arc<str> = config.path.into();
         tracing::info!("listening on http://{address}{path}");
-        let app = Router::new()
-            .fallback(move |request| endpoint(service.clone(), path, routes.clone(), request));
+        let app = Router::new().fallback(
+            move |ConnectInfo(connection): ConnectInfo<Connection>, mut request: Request<Body>| {
+                // The request's headers have arrived, which ends the
+                // connection's wait for them.
+                let serving = connection.requests.begin();
+                let local = ConnectInfo(LocalAddress(connection.local));
+                request.extensions_mut().insert(local);
+                let response = endpoint(service.clone(), path, routes.clone(), request);
+                async move { serving.until_sent(response.await) }
+            },
+        );
         let deadline = token.clone();
         let stopped = async move {
             shutdown.await;
             token.cancel();
         };
-        let app = app.into_make_service_with_connect_info::<LocalAddress>();
+        let app = app.into_make_service_with_connect_info::<Connection>();
         let listener = AbortableListener::new(listener, abort.clone());
         let serve = axum::serve(listener, app).with_graceful_shutdown(stopped);
         let drained = async {

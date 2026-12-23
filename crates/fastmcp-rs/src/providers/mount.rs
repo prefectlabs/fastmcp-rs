@@ -202,10 +202,8 @@ impl Mounted {
         let child = self.child.handle();
         let (method, component) = (request.method.clone(), request.component);
         let child_ctx = self.context(ctx, &child, request)?;
-        let mask = child_ctx.mask_error_details();
-        let name = child_ctx.component().to_owned();
-        let outcome = middleware::run(&child, operation, child_ctx);
-        let masked = |error| masked_for_parent(error, mask, subject, &name);
+        let outcome = middleware::run(&child, operation, child_ctx.clone());
+        let masked = |error| masked_for_parent(error, &child_ctx, subject);
         let traced = crate::telemetry::Delegation::new(&method, component, subject);
         traced.run(ctx, outcome, masked).await
     }
@@ -232,6 +230,19 @@ impl Mounted {
         let child = self.child.handle();
         let child_ctx = self.context(ctx, &child, Incoming::method("resources/read"))?;
         Ok(crate::resources::serve::served(&child_ctx, &Access::of(&child_ctx), uri).await)
+    }
+}
+
+impl Mounted {
+    /// Whether the child proxies its tool `name`, or none when it serves no
+    /// such tool.
+    async fn child_proxies(&self, name: &str, ctx: &Context) -> Option<bool> {
+        let child = self.child.handle();
+        let ctx = self
+            .context(ctx, &child, Incoming::method("tools/call"))
+            .ok()?;
+        let tool = child.served_tool(name, &ctx).await.ok()??;
+        Some(tool.proxied(&ctx).await)
     }
 }
 
@@ -293,6 +304,10 @@ impl Provider for Mounted {
             .find_tool(name, &child_ctx)
             .await
             .map(|tool| tool.task)
+    }
+
+    async fn proxies_tool(&self, name: &str, ctx: &Context) -> bool {
+        self.child_proxies(name, ctx).await.unwrap_or_default()
     }
 
     async fn list_resources(&self, ctx: &Context) -> Result<Vec<Resource>, RequestError> {
@@ -414,22 +429,22 @@ fn served<T>(
     }
 }
 
-/// `error` as it leaves a child that masks error details when `mask` is
-/// set: an unexpected error becomes the masked text, which names the
-/// component `name` as the child knows it, as Python's does, and is logged
+/// `error` as it leaves a child whose context is `ctx`.  When the child
+/// masks error details, an unexpected error becomes the masked text, which
+/// names the component as the child knows it, as Python's does, and is logged
 /// here, so that no parent shows what the child hides.  A child that does
 /// not mask leaves masking to the parent, which keeps the error's cause for
 /// the parent's middleware.
 pub(super) fn masked_for_parent(
     error: RequestError,
-    mask: bool,
+    ctx: &Context,
     subject: Subject,
-    name: &str,
 ) -> RequestError {
-    if !mask {
+    if !ctx.mask_error_details() {
         return error;
     }
-    match error.into_kind() {
+    let name = ctx.component();
+    match error.after_caller(ctx, subject).into_kind() {
         ErrorKind::Unexpected(_) => {
             tracing::warn!(
                 component = name,

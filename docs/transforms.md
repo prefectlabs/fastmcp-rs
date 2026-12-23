@@ -246,6 +246,12 @@ keyword argument(s)".  A hidden argument gets the `ArgTransform`'s
 else the tool's own default; hiding a required argument with neither makes
 the config unable to apply.
 
+When the tool is a [proxied](proxy.md) one, and the config has no replacement
+function and changes no argument's type, the values go to the backend as the
+client sent them, with only the config's own defaults added. The backend
+checks them. Implement `Provider::proxies_tool` for a provider of your own
+that forwards calls the same way.
+
 `ToolTransform::new` refuses two configs that give tools the same name and
 an `ArgTransform` whose settings contradict each other.  The rest is
 checked when a tool is listed or called, since a provider can add a tool at

@@ -86,8 +86,8 @@ impl Resource {
     ) -> Result<Resource, FileResourceError> {
         let path = Arc::new(absolute(path.into())?);
         let matcher = Arc::new(listing.matcher()?);
-        let resource = Self::build(uri.into(), None, move |_: Context, _: Params| {
-            read_directory(Arc::clone(&path), Arc::clone(&matcher))
+        let resource = Self::build(uri.into(), None, move |ctx: Context, _: Params| {
+            read_directory(ctx, Arc::clone(&path), Arc::clone(&matcher))
         });
         Ok(resource.mime_type("application/json"))
     }
@@ -112,13 +112,17 @@ async fn read_file(path: Arc<PathBuf>) -> Result<ResourceResult, ResourceError> 
 }
 
 async fn read_directory(
+    ctx: Context,
     path: Arc<PathBuf>,
     matcher: Arc<Matcher>,
 ) -> Result<ResourceResult, ResourceError> {
     let dir = Arc::clone(&path);
-    let listed = crate::__private::spawn_blocking(move || matcher.list(&dir)).await?;
+    let listed =
+        crate::__private::spawn_blocking(move || matcher.list(&dir, &|| ctx.is_cancelled()))
+            .await?;
     match listed {
-        Ok(files) => {
+        Ok(None) => Err(ResourceError::new("the request was cancelled")),
+        Ok(Some(files)) => {
             let text = serde_json::to_string_pretty(&serde_json::json!({ "files": files }))?;
             Ok(ResourceResult::new([ResourceContent::text(text)]))
         }
@@ -209,16 +213,27 @@ struct Matcher {
 }
 
 impl Matcher {
-    /// The sorted paths below `dir` of the files the listing keeps.
-    fn list(&self, dir: &Path) -> io::Result<Vec<String>> {
+    /// The sorted paths below `dir` of the files the listing keeps, or
+    /// `None` when `stopped`, which it asks before each entry, said to stop.
+    fn list(&self, dir: &Path, stopped: &dyn Fn() -> bool) -> io::Result<Option<Vec<String>>> {
         let mut files = Vec::new();
-        self.walk(dir, "", &mut files)?;
+        let finished = self.walk(dir, "", &mut files, stopped)?;
         files.sort();
-        Ok(files)
+        Ok(finished.then_some(files))
     }
 
-    fn walk(&self, dir: &Path, prefix: &str, files: &mut Vec<String>) -> io::Result<()> {
+    /// Whether it saw every entry, because `stopped` never said to stop.
+    fn walk(
+        &self,
+        dir: &Path,
+        prefix: &str,
+        files: &mut Vec<String>,
+        stopped: &dyn Fn() -> bool,
+    ) -> io::Result<bool> {
         for entry in fs::read_dir(dir)? {
+            if stopped() {
+                return Ok(false);
+            }
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().into_owned();
             let relative = if prefix.is_empty() {
@@ -230,13 +245,15 @@ impl Matcher {
                 if self.descends(&relative) {
                     // Python's rglob skips a subdirectory it cannot read
                     // and lists the rest.
-                    let _ = self.walk(&entry.path(), &relative, files);
+                    if let Ok(false) = self.walk(&entry.path(), &relative, files, stopped) {
+                        return Ok(false);
+                    }
                 }
             } else if self.keeps(&relative) && entry.path().is_file() {
                 files.push(relative);
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Whether the listing looks inside the directory at `relative`.
@@ -476,6 +493,39 @@ mod tests {
                 "text": "{\n  \"files\": [\n    \"a.txt\",\n    \"b.md\"\n  ]\n}",
             }))
         );
+    }
+
+    /// The walk runs on a blocking thread, which dropping the read cannot
+    /// stop, so it looks at whether the request still runs.  The tree has
+    /// seven entries, four of them below `sub`.
+    #[rstest]
+    fn a_listing_stops_when_its_request_ends(#[values(0, 1, 2, 3, 4, 5, 6)] entries: usize) {
+        let dir = tree();
+        let matcher = DirectoryListing::new().recursive().matcher().unwrap();
+        let looks = std::cell::Cell::new(0);
+        let stopped = || looks.replace(looks.get() + 1) == entries;
+
+        let listed = matcher.list(dir.path(), &stopped).unwrap();
+
+        assert_eq!((listed, looks.get()), (None, entries + 1));
+    }
+
+    #[tokio::test]
+    async fn a_listing_whose_request_was_cancelled_fails() {
+        let dir = tree();
+        let cancelled = crate::CancellationToken::new();
+        cancelled.cancel();
+        let snapshot = json!({"requestId": 1, "method": "resources/read", "meta": {}});
+        let snapshot = serde_json::from_value(snapshot).unwrap();
+        let server = FastMCP::new("s").handle();
+        let ctx = crate::Context::detached(&server, snapshot, (), cancelled).unwrap();
+        let matcher = DirectoryListing::new().matcher().unwrap();
+
+        let path = std::sync::Arc::new(dir.path().to_path_buf());
+        let read = super::read_directory(ctx, path, matcher.into()).await;
+
+        let error = read.unwrap_err().to_string();
+        assert_eq!(error, "the request was cancelled");
     }
 
     #[rstest]

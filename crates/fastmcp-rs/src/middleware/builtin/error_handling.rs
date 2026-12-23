@@ -7,9 +7,8 @@ use std::{
 };
 
 use rmcp::model::{ErrorCode, ErrorData};
-use tracing::Level;
 
-use super::{causes, emit, loggable, visible_text};
+use super::{causes, emit, failure_level, loggable, visible_text};
 use crate::{
     ProtocolError,
     middleware::{Message, MessageNext, Middleware, Reply, RequestError},
@@ -244,7 +243,7 @@ impl Middleware for ErrorHandlingMiddleware {
             text.push('\n');
             text.push_str(&std::backtrace::Backtrace::force_capture().to_string());
         }
-        emit(Level::ERROR, &text);
+        emit(failure_level(ctx.as_ref()), &text);
         if let Some(callback) = &self.callback {
             callback(&error, &method);
         }

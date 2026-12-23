@@ -10,17 +10,23 @@ use std::{
 };
 
 use futures::{FutureExt, future::BoxFuture};
-use rmcp::ErrorData;
+use rmcp::{ErrorData, service::PeerRequestOptions};
 use rstest::rstest;
 use serde_json::json;
 
 use super::{Seen, echo};
 use crate::{
-    Context, FastMCP, ProtocolError,
+    CancellationToken, Context, FastMCP, ProtocolError,
     client::Client,
-    middleware::{Message, MessageNext, Middleware, Next, Reply, RequestError, Subject},
+    middleware::{
+        ErrorHandlingMiddleware, LoggingMiddleware, Message, MessageNext, Middleware, Next, Reply,
+        RequestError, Subject,
+    },
     prompts::{Arguments, Prompt},
-    protocol::{CallToolResponse, ContentBlock, JsonObject, Tool},
+    protocol::{
+        CallToolRequest, CallToolRequestParams, CallToolResponse, ClientRequest, ContentBlock,
+        JsonObject, Tool,
+    },
     resources::{Params, Resource, ResourceError},
     server::logs::Logs,
     tools::{self, ToolError},
@@ -362,6 +368,103 @@ async fn an_unexpected_error_is_logged_once() {
         logged.collect::<Vec<_>>(),
         ["a tool failed with an unexpected error"]
     );
+}
+
+/// A server whose tool fails once its request is cancelled.
+fn failing_when_cancelled() -> FastMCP {
+    let tool = tools::Tool::new("waits", |ctx: Context, _: JsonObject| async move {
+        ctx.cancelled().await;
+        Err::<(), _>(ToolError::from(refused()))
+    });
+    FastMCP::new("s").tool(tool)
+}
+
+/// The caller's giving up makes the handler fail, which is no fault of the
+/// server's.
+#[rstest]
+#[case::nothing(
+    failing_when_cancelled(),
+    "a request failed after its caller cancelled it"
+)]
+#[case::error_handling(failing_when_cancelled().middleware(ErrorHandlingMiddleware::new()), "Error in tools/call")]
+#[case::logging(failing_when_cancelled().middleware(LoggingMiddleware::new()), "event=request_error")]
+#[tokio::test]
+async fn a_failure_after_the_caller_gave_up_is_no_warning(
+    #[case] server: FastMCP,
+    #[case] failed: &str,
+) {
+    let (logs, _guard) = Logs::capture();
+    let client = Client::connect(&server).await.unwrap();
+    let request =
+        ClientRequest::CallToolRequest(CallToolRequest::new(CallToolRequestParams::new("waits")));
+    let options = PeerRequestOptions::no_options();
+    let peer = client.peer();
+    let call = peer.send_cancellable_request(request, options).await;
+
+    call.unwrap().cancel(None).await.unwrap();
+
+    let logged = async {
+        while !logs
+            .messages()
+            .iter()
+            .any(|message| message.contains(failed))
+        {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), logged)
+        .await
+        .unwrap();
+    // The SDK warns of every JSON-RPC error it sends, so only an error line
+    // counts from anywhere else.
+    let events = logs.events().into_iter();
+    let (own, others): (Vec<_>, Vec<_>) = events.partition(|(_, text)| text.contains(failed));
+    let levels: Vec<_> = own.into_iter().map(|(level, _)| level).collect();
+    assert_eq!(levels, [tracing::Level::INFO]);
+    let error = |(level, _): &&(tracing::Level, String)| *level == tracing::Level::ERROR;
+    assert_eq!(others.iter().find(error), None);
+    client.close().await.unwrap();
+}
+
+/// A context whose request the caller cancelled, a time limit ended, or
+/// both, on a server that masks error details or not.
+fn ended(by_caller: bool, by_limit: bool, mask: bool) -> Context {
+    let caller = CancellationToken::new();
+    let snapshot = json!({"requestId": 1, "method": "tools/call", "meta": {}});
+    let snapshot = serde_json::from_value(snapshot).unwrap();
+    let server = FastMCP::new("s").mask_error_details(mask).handle();
+    let ctx = Context::detached(&server, snapshot, (), caller.clone()).unwrap();
+    let (ctx, limit) = ctx.with_limit();
+    if by_caller {
+        caller.cancel();
+    }
+    if by_limit {
+        limit.cancel();
+    }
+    ctx
+}
+
+#[rstest]
+#[case::the_caller(true, false, tracing::Level::INFO)]
+#[case::a_time_limit(false, true, tracing::Level::WARN)]
+#[case::both(true, true, tracing::Level::WARN)]
+#[case::nobody(false, false, tracing::Level::WARN)]
+fn only_the_callers_own_cancellation_quiets_a_failure(
+    #[case] by_caller: bool,
+    #[case] by_limit: bool,
+    #[case] level: tracing::Level,
+    #[values(true, false)] mask: bool,
+) {
+    let (logs, _guard) = Logs::capture();
+    let ctx = ended(by_caller, by_limit, mask);
+
+    ctx.log_in_process_failure(&RequestError::from(refused()));
+    let response = RequestError::from(refused()).into_tool_response(&ctx);
+
+    let shown = format!("{:?}", response.unwrap());
+    assert_eq!(shown.contains("upstream refused"), !mask, "{shown}");
+    let levels: Vec<_> = logs.events().into_iter().map(|(level, _)| level).collect();
+    assert_eq!(levels, [level, level]);
 }
 
 #[rstest]

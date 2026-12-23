@@ -208,6 +208,9 @@ pub(crate) type Handler<K> = Arc<
         + Sync,
 >;
 
+/// Answers [`Served::proxied`].
+pub(crate) type Proxied = Arc<dyn Fn(Context) -> BoxFuture<'static, bool> + Send + Sync>;
+
 /// Where a served component comes from, below every transform.
 #[derive(Clone, Debug)]
 pub(crate) enum Origin {
@@ -235,6 +238,8 @@ pub struct Served<K: Kind> {
     handler: Handler<K>,
     pub(super) auth: AuthChecks,
     pub(super) origin: Origin,
+    /// Set for a tool that a provider may serve.
+    pub(super) proxied: Option<Proxied>,
 }
 
 /// A tool as a transform finds it.
@@ -253,6 +258,7 @@ impl<K: Kind> Clone for Served<K> {
             handler: Arc::clone(&self.handler),
             auth: self.auth.clone(),
             origin: self.origin.clone(),
+            proxied: self.proxied.clone(),
         }
     }
 }
@@ -287,6 +293,7 @@ impl<K: Kind> Served<K> {
             handler: Arc::new(move |params, ctx| handler(params, ctx).boxed()),
             auth: AuthChecks::default(),
             origin: Origin::Transform(crate::tools::TaskConfig::forbidden()),
+            proxied: None,
         }
     }
 
@@ -306,6 +313,7 @@ impl<K: Kind> Served<K> {
             }),
             auth,
             origin: Origin::Below(below.to_owned()),
+            proxied: None,
         }
     }
 
@@ -418,6 +426,20 @@ impl<K: Kind> Served<K> {
     }
 }
 
+impl ServedTool {
+    /// Whether a proxy forwards the tool's calls to another server, below
+    /// any transforms, namespaces, and mounted servers.  That server checks
+    /// the arguments, and may accept more than the tool's schema says, so a
+    /// transform of your own that checks arguments can leave a proxied
+    /// tool's alone, as [`ToolTransform`](super::ToolTransform) does.
+    pub async fn proxied(&self, ctx: &Context) -> bool {
+        let asked = self.proxied.as_ref().map(|proxied| proxied(ctx.clone()));
+        futures::future::OptionFuture::from(asked)
+            .await
+            .unwrap_or_default()
+    }
+}
+
 impl From<crate::tools::Tool> for ServedTool {
     /// A tool of the transform's own, built with [`Tool::new`] or a
     /// `#[tool]` function, with its auth checks.
@@ -435,6 +457,7 @@ impl From<crate::tools::Tool> for ServedTool {
             handler,
             auth,
             origin: Origin::Transform(task),
+            proxied: None,
         }
     }
 }

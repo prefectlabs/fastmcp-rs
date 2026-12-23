@@ -16,6 +16,10 @@ const DEFAULT_PATH: &str = "/mcp";
 /// limit: 4 MiB, rmcp's own default.
 const DEFAULT_MAX_REQUEST_BODY_BYTES: usize = 4 * 1024 * 1024;
 
+/// How long a request body may take to arrive when nothing sets a time.  The
+/// default body limit, 4 MiB, arrives in it at 1.2 Mbit/s.
+const DEFAULT_REQUEST_BODY_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// How long a shutdown waits for requests in flight when nothing sets a
 /// time.
 const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -82,6 +86,7 @@ pub struct HttpConfig {
     pub(crate) allowed_origins: Option<Vec<String>>,
     pub(crate) host_origin_protection: Option<Protection>,
     pub(crate) max_request_body_bytes: usize,
+    pub(crate) request_body_timeout: Duration,
     pub(crate) shutdown_timeout: Duration,
 }
 
@@ -95,6 +100,7 @@ impl Default for HttpConfig {
             allowed_origins: None,
             host_origin_protection: None,
             max_request_body_bytes: DEFAULT_MAX_REQUEST_BODY_BYTES,
+            request_body_timeout: DEFAULT_REQUEST_BODY_TIMEOUT,
             shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
         }
     }
@@ -155,6 +161,29 @@ impl HttpConfig {
     #[must_use]
     pub fn max_request_body_bytes(mut self, bytes: usize) -> Self {
         self.max_request_body_bytes = bytes;
+        self
+    }
+
+    /// How long a request's body may take to arrive once its headers have,
+    /// 30 seconds by default, so a client that never finishes one cannot
+    /// hold the connection and what the server has read of it.  The MCP
+    /// endpoint and the `fastmcp-rs-oauth` routes answer a late body with
+    /// 408 Request Timeout, any other handler gets an error from its read,
+    /// and the connection closes.  Raise it with
+    /// [`max_request_body_bytes`](Self::max_request_body_bytes) for a
+    /// server that takes large bodies.
+    ///
+    /// The time runs only until the body has arrived, so it cuts off
+    /// neither a call that runs longer nor an open `subscriptions/listen`
+    /// stream.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `timeout` is zero.
+    #[must_use]
+    pub fn request_body_timeout(mut self, timeout: Duration) -> Self {
+        assert!(!timeout.is_zero(), "request_body_timeout must not be zero");
+        self.request_body_timeout = timeout;
         self
     }
 
