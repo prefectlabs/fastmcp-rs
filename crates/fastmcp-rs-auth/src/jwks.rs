@@ -20,6 +20,10 @@ use crate::{
 /// How long fetched keys serve tokens before the set is fetched again.
 const TTL: Duration = Duration::from_hours(1);
 
+/// The least time between two warnings that the set cannot be fetched,
+/// whatever the time between the fetches.
+const WARNING_INTERVAL: Duration = Duration::from_secs(30);
+
 /// The cap on a JWKS body that the SSRF-safe fetcher reads, as Python's.
 pub(crate) const MAX_SSRF_SIZE: usize = 64 << 10;
 
@@ -110,6 +114,9 @@ struct State {
     attempted_at: Option<Instant>,
     /// Why the last refresh failed, or `None` when it succeeded.
     error: Option<String>,
+    /// When a failed refresh was last logged, or `None` once one has
+    /// succeeded.
+    warned_at: Option<Instant>,
     /// The end of the refresh that is running, which tokens wait on.
     refresh: Option<watch::Receiver<bool>>,
 }
@@ -192,6 +199,11 @@ impl Shared {
     async fn refresh(self: Arc<Self>, done: watch::Sender<bool>) {
         let running = Running(self.clone());
         let error = self.load().await.err();
+        if let Some(error) = &error
+            && self.lock().warns()
+        {
+            tracing::warn!(uri = self.uri, %error, "fetching the key set failed");
+        }
         self.lock().error = error;
         drop(running);
         done.send_replace(true);
@@ -236,11 +248,22 @@ impl Shared {
         state.keys = keys;
         state.skipped = skipped;
         state.fetched_at = Some(Instant::now());
+        state.warned_at = None;
         Ok(())
     }
 }
 
 impl State {
+    /// Whether to log a refresh that failed now, which it then counts as
+    /// logged.
+    fn warns(&mut self) -> bool {
+        let due = (self.warned_at).is_none_or(|at| at.elapsed() >= WARNING_INTERVAL);
+        if due {
+            self.warned_at = Some(Instant::now());
+        }
+        due
+    }
+
     /// The key for `kid` when the set is fresh and holds it.
     fn fresh(&self, kid: &str) -> Option<&DecodingKey> {
         let fresh = self.fetched_at.is_some_and(|at| at.elapsed() < TTL);

@@ -336,6 +336,32 @@ fn a_cancelled_call_finishes_its_work() {
     assert_eq!(files(dir.path()), BTreeSet::from(["c/j.json".to_owned()]));
 }
 
+/// Culling only frees space, so it stops when its caller does.  The pool's
+/// one thread is busy until the cull has been dropped.
+#[test]
+fn a_cancelled_cull_removes_nothing_more() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    let (store, dir, clock) = open();
+    runtime.block_on(async {
+        let ttl = Ttl::After(Duration::from_secs(1));
+        store.put("c", "expired", Map::new(), ttl).await.unwrap();
+        clock.advance(Duration::from_secs(2));
+        let (free, busy) = std::sync::mpsc::channel::<()>();
+        let holding = tokio::task::spawn_blocking(move || busy.recv());
+
+        let mut cull = Box::pin(store.cull());
+        assert!(futures::poll!(&mut cull).is_pending());
+        drop(cull);
+        free.send(()).unwrap();
+        holding.await.unwrap().unwrap();
+        store.get("c", "other").await.unwrap();
+    });
+    assert!(files(dir.path()).contains("c/expired.json"));
+}
+
 #[cfg(unix)]
 mod unix {
     use std::{

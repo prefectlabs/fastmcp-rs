@@ -57,6 +57,13 @@ fn jwt(audience: Option<&str>) {
     builder.build().unwrap();
 }
 
+fn jwt_for_any_audience(_: Option<&str>) {
+    let builder = JwtVerifier::builder()
+        .public_key("secret")
+        .algorithm(Algorithm::HS256);
+    builder.any_audience().build().unwrap();
+}
+
 fn introspection(audience: Option<&str>) {
     let builder =
         IntrospectionTokenVerifier::builder("https://idp.example.com/introspect", "api", "s");
@@ -69,6 +76,7 @@ fn introspection(audience: Option<&str>) {
 #[rstest]
 #[case::jwt_without(jwt, None, true)]
 #[case::jwt_with(jwt, Some("https://api.example.com/mcp"), false)]
+#[case::jwt_for_any(jwt_for_any_audience, None, false)]
 #[case::introspection_without(introspection, None, true)]
 #[case::introspection_with(introspection, Some("https://api.example.com/mcp"), false)]
 #[tokio::test]

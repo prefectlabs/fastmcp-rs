@@ -8,7 +8,8 @@
 //! collection directory for a link at any moment cannot send an operation
 //! outside the root.  The functions are synchronous: the store runs each on
 //! tokio's blocking pool as one task, which finishes even when its caller
-//! stops waiting, so a cancelled call never leaves a temporary file.
+//! stops waiting, so a cancelled call never leaves a temporary file.  Only
+//! a cull, which leaves nothing half done between two files, stops early.
 
 use std::{
     ffi::OsStr,
@@ -440,19 +441,25 @@ fn taken(error: &io::Error, windows: bool) -> bool {
 /// Removes the files of entries that have expired at `now`, in every
 /// directory in the root.  Entries that are links are skipped, as Python
 /// skips a collection directory that a link leads out of the root, and so
-/// is anything that cannot be read.
-pub(crate) fn cull(root: &Dir, now: SystemTime) -> io::Result<()> {
+/// is anything that cannot be read.  It ends early once `stopped`, which it
+/// asks before each file, says so.
+pub(crate) fn cull(root: &Dir, now: SystemTime, stopped: &dyn Fn() -> bool) -> io::Result<()> {
     for entry in root.entries()? {
-        let _ = cull_collection(root, entry, now);
+        let _ = cull_collection(root, entry, now, stopped);
     }
     Ok(())
 }
 
-fn cull_collection(root: &Dir, entry: io::Result<DirEntry>, now: SystemTime) -> io::Result<()> {
+fn cull_collection(
+    root: &Dir,
+    entry: io::Result<DirEntry>,
+    now: SystemTime,
+    stopped: &dyn Fn() -> bool,
+) -> io::Result<()> {
     let entry = entry?;
     if entry.file_type()?.is_dir() {
         let dir = entry.open_dir()?;
-        for file in dir.entries()? {
+        for file in dir.entries()?.take_while(|_| !stopped()) {
             let _ = cull_file(root, &dir, file, now);
         }
     }
@@ -563,6 +570,30 @@ mod tests {
         super::remove_if_same(&dir, &dir, name, read).unwrap();
 
         assert_eq!(dir.exists("k.json"), kept);
+    }
+
+    /// The caller stops waiting while the first file is being removed.
+    #[test]
+    fn cull_stops_before_the_next_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Dir::open_ambient_dir(tmp.path(), ambient_authority()).unwrap();
+        let now = SystemTime::now();
+        let ttl = Ttl::After(Duration::from_secs(1));
+        let entry = Entry::new(Map::new(), ttl, now - Duration::from_secs(2)).unwrap();
+        for file in ["a/1.json", "a/2.json", "b/1.json"] {
+            let (dir, name) = file.split_once('/').unwrap();
+            super::write(&root, dir, name, entry.to_document().as_bytes()).unwrap();
+        }
+        let stopped = std::rc::Rc::new(std::cell::Cell::new(false));
+        let stop = stopped.clone();
+        AFTER_CULL_COMPARE.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || stop.set(true)));
+        });
+
+        super::cull(&root, now, &|| stopped.get()).unwrap();
+
+        let files = ["a", "b"].map(|dir| root.read_dir(dir).unwrap().count());
+        assert_eq!(files.iter().sum::<usize>(), 2);
     }
 
     #[test]

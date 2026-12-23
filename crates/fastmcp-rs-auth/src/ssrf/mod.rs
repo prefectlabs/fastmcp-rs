@@ -49,6 +49,12 @@ pub enum Error {
     /// raises `SSRFFetchError` here.
     #[error("{0}")]
     Fetch(String),
+    /// The fetch was allowed and failed in a way that may pass: the host's
+    /// name did not resolve, the connection failed or timed out, or the
+    /// host answered 429 or a 5xx status.  Python raises `SSRFError` for a
+    /// name and `SSRFFetchError` for the rest.
+    #[error("{0}")]
+    Unavailable(String),
     /// The fetcher's [`ConnectGate`] refused the fetch before it
     /// connected, with the gate's message.  Python has no such gate.
     #[error("{0}")]

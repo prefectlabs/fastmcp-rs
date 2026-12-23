@@ -87,7 +87,7 @@ fn refused(message: &str) -> Error {
     "https://example.com/path", false, &["::ffff:10.0.0.1", "10.0.0.1", "10.0.0.2"], &[],
     blocked("'10.0.0.1', '10.0.0.2'"),
 )]
-#[case::resolver_answers_nothing("https://example.com/path", false, &[], &[], refused("DNS resolution returned no addresses for example.com"))]
+#[case::resolver_answers_nothing("https://example.com/path", false, &[], &[], Error::Unavailable("DNS resolution returned no addresses for example.com".to_owned()))]
 #[case::trust_proxy_without_proxy(
     "https://example.com/path", false, &[],
     &[("FASTMCP_SSRF_TRUST_PROXY", "true"), ("HTTP_PROXY", "http://proxy.internal:3128"), ("HTTPS_PROXY", "")],
@@ -150,7 +150,7 @@ async fn unsafe_urls_are_refused(
 }
 
 #[tokio::test]
-async fn a_failed_lookup_is_refused() {
+async fn a_failed_lookup_is_an_unreachable_host() {
     let lookup: super::Lookup =
         Arc::new(|_, _| Box::pin(async { Err(io::Error::other("no such host")) }));
     let hooks = Hooks {
@@ -159,7 +159,8 @@ async fn a_failed_lookup_is_refused() {
         ..Hooks::default()
     };
     let result = fetcher(hooks).fetch("https://example.com/path").await;
-    let expected = refused("DNS resolution failed for example.com: no such host");
+    let why = "DNS resolution failed for example.com: no such host";
+    let expected = Error::Unavailable(why.to_owned());
     assert_eq!(result, Err(expected));
 }
 
@@ -168,7 +169,10 @@ async fn a_failed_lookup_is_refused() {
 #[tokio::test]
 async fn localhost_is_refused_with_the_system_resolver() {
     let result = Fetcher::new().fetch("https://localhost/path").await;
-    assert!(matches!(result, Err(Error::Unsafe(_))), "{result:?}");
+    assert!(
+        matches!(result, Err(Error::Unsafe(_) | Error::Unavailable(_))),
+        "{result:?}"
+    );
 }
 
 /// Hooks hold closures and test certificates, which say nothing useful in
@@ -339,7 +343,7 @@ async fn an_oversized_response_head_is_an_error(#[case] headers: Vec<String>) {
     .await;
     let (fetcher, base) = relaxed(&server);
     let result = fetcher.fetch(&format!("{base}/doc")).await;
-    assert!(matches!(result, Err(Error::Fetch(_))), "{result:?}");
+    assert!(matches!(result, Err(Error::Unavailable(_))), "{result:?}");
 }
 
 /// The server promises 100 bytes, sends 10, and hangs up.
@@ -348,7 +352,7 @@ async fn a_body_cut_short_is_an_error() {
     let server = tls_server(|_| response("200 OK", &["Content-Length: 100"], "0123456789")).await;
     let (fetcher, base) = relaxed(&server);
     let url = format!("{base}/doc");
-    let Err(Error::Fetch(message)) = fetcher.fetch(&url).await else {
+    let Err(Error::Unavailable(message)) = fetcher.fetch(&url).await else {
         panic!("the fetch did not fail");
     };
     assert!(
@@ -364,7 +368,7 @@ async fn an_untrusted_certificate_is_an_error() {
     let (mut fetcher, base) = relaxed(&server);
     fetcher.hooks.roots.clear();
     let url = format!("{base}/doc");
-    let Err(Error::Fetch(message)) = fetcher.fetch(&url).await else {
+    let Err(Error::Unavailable(message)) = fetcher.fetch(&url).await else {
         panic!("the fetch did not fail");
     };
     assert!(
@@ -387,7 +391,10 @@ async fn a_silent_server_times_out() {
     let url = format!("https://example.com:{}/slow", addr.port());
     let fetcher = fetcher(hooks).timeout(Duration::from_millis(100));
     let result = fetcher.fetch(&url).await;
-    assert_eq!(result, Err(Error::Fetch(format!("Timeout fetching {url}"))));
+    assert_eq!(
+        result,
+        Err(Error::Unavailable(format!("Timeout fetching {url}")))
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -403,7 +410,9 @@ async fn a_lookup_that_never_answers_stops_at_the_overall_timeout() {
     let result = fetcher.fetch(url).await;
     assert_eq!(
         result,
-        Err(Error::Fetch(format!("Overall timeout exceeded: {url}")))
+        Err(Error::Unavailable(format!(
+            "Overall timeout exceeded: {url}"
+        )))
     );
 }
 
@@ -426,7 +435,7 @@ async fn the_last_connection_error_is_reported() {
     let (mut fetcher, base) = relaxed(&server);
     fetcher.hooks.lookup = Some(lookup_to(&["::1"]));
     let url = format!("{base}/doc");
-    let Err(Error::Fetch(message)) = fetcher.fetch(&url).await else {
+    let Err(Error::Unavailable(message)) = fetcher.fetch(&url).await else {
         panic!("the fetch did not fail");
     };
     assert!(
@@ -552,11 +561,25 @@ async fn a_proxy_that_hangs_up_is_an_error() {
     ];
     let (fetcher, base, _) = proxied(&server, &vars);
     let url = format!("{base}/doc");
-    let Err(Error::Fetch(message)) = fetcher.fetch(&url).await else {
+    let Err(Error::Unavailable(message)) = fetcher.fetch(&url).await else {
         panic!("the fetch did not fail");
     };
     assert!(
         message.starts_with(&format!("Error fetching {url}: ")),
         "{message}"
     );
+}
+
+/// A status that may pass, unlike a 404.
+#[rstest]
+#[case::too_many_requests("429 Too Many Requests", 429)]
+#[case::overloaded("503 Service Unavailable", 503)]
+#[tokio::test]
+async fn a_busy_host_is_unavailable(#[case] line: &'static str, #[case] status: u16) {
+    let server = tls_server(move |_| response(line, &["Content-Length: 0"], "")).await;
+    let (fetcher, base) = relaxed(&server);
+    let url = format!("{base}/doc");
+    let result = fetcher.fetch(&url).await;
+    let message = format!("HTTP {status} fetching {url}");
+    assert_eq!(result, Err(Error::Unavailable(message)));
 }

@@ -452,7 +452,14 @@ impl Forwarder {
             state.expires_at = Some(Instant::now() + FORWARDED_TTL);
         } else {
             state.retry_at = Some(Instant::now() + FORWARDED_RETRY);
-            tracing::warn!(name = self.name, %error, "failed to fetch authorization server metadata");
+            // Until the retry, every request gets what this fetch left: the
+            // last document, or a 500.
+            let (name, route) = (&self.name, AUTHORIZATION_SERVER_METADATA);
+            if state.document.is_some() {
+                tracing::warn!(name, %error, "failed to fetch authorization server metadata");
+            } else {
+                tracing::error!(name, route, %error, "failed to fetch authorization server metadata");
+            }
         }
         drop(state);
         drop(running);

@@ -6,6 +6,11 @@
     reason = "test helpers fail the test the same way the tests do"
 )]
 
+use std::{
+    io,
+    sync::{Arc, Mutex},
+};
+
 use axum::{
     Router,
     body::Body,
@@ -350,4 +355,113 @@ fn a_base_url_the_router_cannot_serve_is_refused() {
             .contains("has a path segment that starts with : or *"),
         "{error}"
     );
+}
+
+/// Collects what a subscriber writes.
+#[derive(Clone, Default)]
+struct Written(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for Written {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The lines this crate logged at warn level or above while `run` ran.
+async fn logged(run: impl Future<Output = ()>) -> Vec<String> {
+    let written = Written::default();
+    let writer = written.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(move || writer.clone())
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+    run.await;
+    drop(guard);
+    let written = String::from_utf8(written.0.lock().unwrap().clone()).unwrap();
+    let ours = written.lines().filter(|line| line.contains("fastmcp_auth"));
+    ours.map(str::to_owned).collect()
+}
+
+/// Requests that get the failed fetch's answer again log nothing new.
+#[tokio::test]
+async fn forwarded_metadata_that_answers_500_is_one_error_with_its_route() {
+    let idp = FakeIdp::start().await.unwrap();
+    idp.set_fault(Fault::ServerError);
+    let route = forwarding(&idp);
+
+    let lines = logged(async {
+        for _ in 0..3 {
+            call(&route, Method::GET).await;
+        }
+    })
+    .await;
+
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("ERROR"), "{lines:?}");
+    let route = "route=\"/.well-known/oauth-authorization-server\"";
+    assert!(lines[0].contains(route), "{lines:?}");
+}
+
+/// The last document still answers, so nobody got a 500.
+#[tokio::test]
+async fn forwarded_metadata_that_cannot_be_refreshed_is_a_warning() {
+    let idp = FakeIdp::start().await.unwrap();
+    let route = forwarding(&idp);
+    let first = call(&route, Method::GET).await;
+    idp.set_fault(Fault::ServerError);
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_mins(6)).await;
+    tokio::time::resume();
+
+    let lines = logged(async {
+        assert_eq!(call(&route, Method::GET).await, first);
+    })
+    .await;
+
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("WARN"), "{lines:?}");
+}
+
+/// The verifier may fetch as often as its refresh interval says, which is
+/// no reason to log as often.
+#[tokio::test]
+async fn a_key_set_that_cannot_be_fetched_warns_every_thirty_seconds_until_one_is() {
+    let idp = FakeIdp::start().await.unwrap();
+    let verifier = fastmcp_auth::JwtVerifier::builder()
+        .jwks_uri(idp.jwks_uri())
+        .jwks_refresh_interval(std::time::Duration::ZERO)
+        .any_audience()
+        .build()
+        .unwrap();
+    let token = idp.token(&serde_json::json!({"sub": "user-1"}));
+    let failures = async |times: usize| {
+        idp.set_fault(Fault::ServerError);
+        for _ in 0..times {
+            verifier.verify_token(&token).await.unwrap_err();
+        }
+    };
+    let pass = async |seconds| {
+        tokio::time::pause();
+        tokio::time::advance(std::time::Duration::from_secs(seconds)).await;
+        tokio::time::resume();
+    };
+
+    let first = logged(failures(3)).await;
+    pass(31).await;
+    let later = logged(failures(3)).await;
+    idp.set_fault(Fault::Healthy);
+    verifier.verify_token(&token).await.unwrap();
+    pass(3601).await;
+    let again = logged(failures(3)).await;
+
+    assert_eq!([first.len(), later.len(), again.len()], [1, 1, 1]);
+    assert!(first[0].contains("WARN"), "{first:?}");
+    assert!(first[0].contains("HTTP 500 fetching"), "{first:?}");
 }

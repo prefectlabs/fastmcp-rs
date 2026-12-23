@@ -98,8 +98,10 @@ keeps a token that may be good. The verifiers in `fastmcp-rs-auth` never
 do: like Python's, they refuse a token they cannot check, so an
 introspection endpoint that is down gets 401.
 
-The endpoint serves POST and DELETE. Any other method gets 405 before the
-token is checked, as from Python FastMCP's stateless app. The reason a token was refused is logged at `debug` level through
+The endpoint checks the token of every request before its method and before
+it reads its body, so a client may start with a GET and learn from the 401
+where to get a token. With a valid token, every method but POST gets 405
+with `Allow: POST`, because the server is stateless. The reason a token was refused is logged at `debug` level through
 `tracing` and never sent to the client.
 
 This example serves a server with a fixed token table and checks the
@@ -264,6 +266,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 ### The key set cache
+
+A key set that cannot be fetched is logged as a warning through `tracing`,
+at most every 30 seconds until a fetch succeeds.
 
 The verifier fetches the key set on the first token, and keeps it for one
 hour. A token whose `kid` is not in the cached set makes it fetch the whole
@@ -617,7 +622,9 @@ default, and the whole fetch has another, 30 seconds by default.
 `Fetcher::connect_gate` takes a `ConnectGate`, which the fetcher asks
 before each fetch connects, with the addresses it checked. The gate
 returns a value the fetch holds until it ends, or a refusal, which the
-fetch returns as `ssrf::Error::Limited`. The client metadata document
+fetch returns as `ssrf::Error::Limited`. `ssrf::Error::Unavailable` is a
+fetch that may succeed later: the name did not resolve, the connection
+failed or timed out, or the host answered 429 or a 5xx status. The client metadata document
 manager uses one to cap the fetches running against each address. A
 fetch through a trusted proxy, below, resolves nothing and does not ask
 the gate.

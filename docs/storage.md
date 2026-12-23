@@ -210,7 +210,9 @@ The lock lives in
 `.fastmcp-put-if-absent.lock`; if it stays busy for 30 seconds, the call
 returns an I/O timeout error.  Each operation runs to the end on tokio's
 blocking thread pool, even when its caller stops waiting,
-so a cancelled call leaves no temporary file.
+so a cancelled call leaves no temporary file.  A cull is the exception: it
+stops before the next file when its future is dropped, and the next cull
+removes the rest.
 
 The store opens its directory once and opens every collection and file
 relative to it.  It refuses a path that a symbolic link, or a junction on

@@ -222,7 +222,9 @@ impl Fetcher {
         let fetch = self.run(url, headers, statuses);
         match tokio::time::timeout(self.overall_timeout, fetch).await {
             Ok(result) => result,
-            Err(_) => Err(Error::Fetch(format!("Overall timeout exceeded: {url}"))),
+            Err(_) => Err(Error::Unavailable(format!(
+                "Overall timeout exceeded: {url}"
+            ))),
         }
     }
 
@@ -243,7 +245,13 @@ impl Fetcher {
         let mut response = request.send().await.map_err(failed(raw))?;
         let status = response.status().as_u16();
         if !statuses.contains(&status) {
-            return Err(Error::Fetch(format!("HTTP {status} fetching {raw}")));
+            let message = format!("HTTP {status} fetching {raw}");
+            let passing = status == 429 || status >= 500;
+            return Err(if passing {
+                Error::Unavailable(message)
+            } else {
+                Error::Fetch(message)
+            });
         }
         let length = response.headers().get(header::CONTENT_LENGTH);
         let length = length.and_then(|value| value.to_str().ok()?.parse::<u64>().ok());
@@ -353,8 +361,9 @@ impl Fetcher {
             Some(lookup) => lookup(host.to_owned(), port).await,
             None => system_lookup(host, port).await,
         };
-        let found = found
-            .map_err(|error| Error::Unsafe(format!("DNS resolution failed for {host}: {error}")))?;
+        let found = found.map_err(|error| {
+            Error::Unavailable(format!("DNS resolution failed for {host}: {error}"))
+        })?;
         let mut addrs: Vec<IpAddr> = Vec::new();
         for ip in found.into_iter().map(|ip| ip.to_canonical()) {
             if !addrs.contains(&ip) {
@@ -362,7 +371,7 @@ impl Fetcher {
             }
         }
         if addrs.is_empty() {
-            return Err(Error::Unsafe(format!(
+            return Err(Error::Unavailable(format!(
                 "DNS resolution returned no addresses for {host}"
             )));
         }
@@ -505,9 +514,9 @@ fn failed(raw: &str) -> impl FnOnce(reqwest::Error) -> Error + '_ {
             source = cause.source();
         }
         if error.is_timeout() {
-            return Error::Fetch(format!("Timeout fetching {raw}"));
+            return Error::Unavailable(format!("Timeout fetching {raw}"));
         }
-        Error::Fetch(format!("Error fetching {raw}: {}", causes.join(": ")))
+        Error::Unavailable(format!("Error fetching {raw}: {}", causes.join(": ")))
     }
 }
 

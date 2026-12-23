@@ -68,7 +68,10 @@ mod tree;
 use std::{io, path::Path, sync::Arc};
 
 use cap_std::{ambient_authority, fs::Dir};
-use fastmcp::store::{Clock, Entry, Store, StoreError, SystemClock, Ttl};
+use fastmcp::{
+    CancellationToken,
+    store::{Clock, Entry, Store, StoreError, SystemClock, Ttl},
+};
 use serde_json::{Map, Value};
 
 use sanitize::{MAX_COLLECTION_LENGTH, max_key_length, sanitize};
@@ -139,17 +142,22 @@ impl FileStore {
     /// symbolic links, to collection directories as well as to files.  It
     /// leaves a file alone when a put replaced it after this read it.
     ///
+    /// Dropping the future stops the cull before the next file.  What it
+    /// has not removed waits for the next cull.
+    ///
     /// # Errors
     ///
     /// Returns an error only when it cannot list the root.
     pub async fn cull(&self) -> Result<(), StoreError> {
         let (root, now) = (self.root.clone(), self.clock.now());
-        blocking(move || tree::cull(&root, now)).await
+        let stopped = CancellationToken::new();
+        let _stop = stopped.clone().drop_guard();
+        blocking(move || tree::cull(&root, now, &|| stopped.is_cancelled())).await
     }
 }
 
 /// Runs `f` on tokio's blocking thread pool.  The work runs to the end even
-/// when the caller stops waiting for it.
+/// when the caller stops waiting for it, unless `f` itself stops.
 async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> io::Result<T> + Send + 'static,
 ) -> Result<T, StoreError> {

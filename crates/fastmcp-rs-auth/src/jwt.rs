@@ -93,6 +93,7 @@ pub struct JwtVerifierBuilder {
     issuers: Vec<String>,
     audiences: Vec<String>,
     resource_audience: Option<watch::Receiver<String>>,
+    any_audience: bool,
     permissions_claim: Option<String>,
     algorithm: Algorithm,
     required_scopes: Vec<String>,
@@ -138,6 +139,15 @@ impl JwtVerifierBuilder {
     /// `scp`, either as whitespace-separated text or a list.
     pub fn permissions_claim(mut self, claim: impl Into<String>) -> Self {
         self.permissions_claim = Some(claim.into());
+        self
+    }
+
+    /// Builds a verifier that has no audience without the warning that it
+    /// accepts tokens issued for any service, for a caller that checks in
+    /// another way whom a token is for, or gives a warning of its own.  An
+    /// audience that is configured is still checked.
+    pub fn any_audience(mut self) -> Self {
+        self.any_audience = true;
         self
     }
 
@@ -263,7 +273,7 @@ impl JwtVerifierBuilder {
                 Keys::Jwks(Box::new(cache))
             }
         };
-        if self.audiences.is_empty() && self.resource_audience.is_none() {
+        if self.audiences.is_empty() && self.resource_audience.is_none() && !self.any_audience {
             tracing::warn!(
                 "JwtVerifier has no audience, so it accepts tokens issued for any service; the MCP spec says a server MUST refuse tokens not issued for it"
             );
