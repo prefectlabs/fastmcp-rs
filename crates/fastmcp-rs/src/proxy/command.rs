@@ -232,8 +232,7 @@ mod tests {
     use crate::{
         client::probe::{self, Probe},
         protocol::{self as p, CallToolRequestParams},
-        providers::Provider,
-        proxy::{ProxyProvider, tests::context},
+        proxy::tests::context,
     };
 
     #[rstest::rstest]
@@ -388,8 +387,12 @@ mod tests {
 
     /// The program exited before it answered or read anything, for the
     /// second time in a row, so the request may be sent again but not yet.
+    /// On Windows nothing shows that it was not read, so it never is.
+    #[cfg(not(windows))]
     #[tokio::test(start_paused = true)]
     async fn sending_an_unread_request_again_waits_for_no_delay_and_skips_none() {
+        use crate::{providers::Provider as _, proxy::ProxyProvider};
+
         let (process, client) = running(false, 1).await;
         let command = ProxyCommand::new(Command::new("nonexistent-fastmcp-program"));
         *command.process() = process;
